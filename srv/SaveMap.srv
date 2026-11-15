@@ -1,7 +1,14 @@
-# 存储地图服务
-# 服务名: /lightning/save_map
-# 启动slam节点后提供
+# Save map service
+# Service name: /lightning/save_map
+# Provided once the SLAM node is running
 
-string map_id        # 地图名称（唯一标识）
+string map_id        # Map name (unique ID); saved to ./data/<map_id>/. Must be non-empty and contain no '/'
 ---
-uint32 response     # 为0时成功， 1保存地图已经在运行 2图像渲染重置失败 3地图数据为空，无法保存，4扩图定位失败
+# Response codes:
+#   0  success
+#   1  map saving is already running
+#   2  grid map could not be saved (image / map.yaml)
+#   3  map data is empty (no keyframes yet), nothing to save
+#   4  map-extension localization failed
+#   5  invalid map_id (empty or contains '/')
+uint32 response

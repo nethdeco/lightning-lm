@@ -1,17 +1,17 @@
-# 定位命令
-# 服务名: /lightning/loc_cmd
-# 用于重定位、设置地图等指令
+# Localization command
+# Service name: /lightning/loc_cmd
+# Commands for relocalization, setting the map, etc.
 
-uint8 CMD_LOC_SET_MAP = 1       # 设置地图
-uint8 CMD_LOC_INIT_POSE = 3     # 设置重定位姿，参数由x y yaw 给出
-uint8 CMD_LOC_INIT_LIST = 4     # 设置重定位点列表，由建图工具设置并保存成队列
+uint8 CMD_LOC_SET_MAP = 1       # Set the map
+uint8 CMD_LOC_INIT_POSE = 3     # Set the relocalization pose, given by x, y, yaw
+uint8 CMD_LOC_INIT_LIST = 4     # Set the list of relocalization points, created and saved as a queue by the mapping tool
 
-uint8 id               # 命令id
-float64 x              # 重定位点坐标x
-float64 y              # 重定位点坐标x
-float64 z              # 重定位点坐标x
-string map_id          # 地图路径
-std_msgs/Header header  # 时间戳
+uint8 id               # Command ID
+float64 x              # Relocalization point x
+float64 y              # Relocalization point y
+float64 z              # Relocalization point z
+string map_id          # Map path
+std_msgs/Header header  # Timestamp
 
 ---
-uint32 result           # 为0表示成功
+uint32 result           # 0 means success
