@@ -1,5 +1,7 @@
 #include "pointcloud_preprocess.h"
+#include <cmath>
 #include <execution>
+#include <numeric>
 
 #include <glog/logging.h>
 
@@ -11,6 +13,17 @@ void PointCloudPreprocess::Set(LidarType lid_type, double bld, int pfilt_num) {
     point_filter_num_ = pfilt_num;
 }
 
+/**
+ * Convert a standard ROS PointCloud2 scan into the internal point cloud.
+ *
+ * Dispatches on `fasterlio.lidar_type` from the config (Ouster, Velodyne or RoboSense).
+ * The handler filters and downsamples the scan into cloud_out_, which is then copied to
+ * pcl_out. Each output point carries its time offset within the scan in ms, used later
+ * for motion undistortion.
+ *
+ * Livox scans use the CustomMsg overload below. If lidar_type_ is not a PointCloud2 type
+ * (e.g. AVIA), an error is logged and pcl_out receives whatever cloud_out_ held before.
+ */
 void PointCloudPreprocess::Process(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg, PointCloudType::Ptr &pcl_out) {
     switch (lidar_type_) {
         case LidarType::OUST64:
@@ -32,59 +45,92 @@ void PointCloudPreprocess::Process(const sensor_msgs::msg::PointCloud2 ::SharedP
     *pcl_out = cloud_out_;
 }
 
+/**
+ * Convert a Livox CustomMsg scan (livox_ros_driver2) into the internal point cloud.
+ *
+ * Keeps every point_filter_num_-th point that is inside the height ROI (roi.height_min/max)
+ * and outside the blind zone (fasterlio.blind), and drops consecutive duplicate points.
+ * Each output point carries its time offset within the scan in ms.
+ *
+ * An empty scan gives an empty pcl_out.
+ */
 void PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg,
                                    PointCloudType::Ptr &pcl_out) {
     cloud_out_.clear();
     cloud_full_.clear();
 
-    int plsize = msg->point_num;
+    const int plsize = msg->point_num;
+
+    // Nothing to do for an empty scan.
+    if (plsize == 0) {
+        *pcl_out = cloud_out_;
+        return;
+    }
 
     cloud_out_.reserve(plsize);
     cloud_full_.resize(plsize);
 
+    // is_valid_pt[i] is set to 1 for points that pass the filters in pass 1.
+    // char instead of bool: std::vector<bool> packs bits, so parallel writes would race.
     std::vector<char> is_valid_pt(plsize, 0);
-    std::vector<uint> index(plsize - 1);
-    for (uint i = 0; i < plsize - 1; ++i) {
-        index[i] = i + 1;  // 从1开始
-    }
 
+    // Point indices 0 .. plsize-1, iterated in parallel below.
+    std::vector<uint> index(plsize);
+    std::iota(index.begin(), index.end(), 0);
+
+    // Pass 1 (parallel): convert each sampled point and mark it valid if it is inside the
+    // height ROI and outside the blind zone. Each iteration only touches its own index.
     std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const uint &i) {
-        // if ((msg->points[i].line < num_scans_) &&
-        // ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00)) {
+        // Downsample: only every point_filter_num_-th point is used.
         if (i % point_filter_num_ != 0) {
             return;
         }
 
-        cloud_full_[i].x = msg->points[i].x;
-        cloud_full_[i].y = msg->points[i].y;
-        cloud_full_[i].z = msg->points[i].z;
-        cloud_full_[i].intensity = msg->points[i].reflectivity;
+        // Copy the Livox point into our point type.
+        PointType &pt = cloud_full_[i];
+        pt.x = msg->points[i].x;
+        pt.y = msg->points[i].y;
+        pt.z = msg->points[i].z;
+        pt.intensity = msg->points[i].reflectivity;
 
-        // use curvature as time of each laser points, curvature unit: ms
-        cloud_full_[i].time = msg->points[i].offset_time / double(1000000);
+        // Per-point time offset, stored in ms (offset_time is in ns).
+        pt.time = msg->points[i].offset_time / double(1000000);
 
-        if (cloud_full_[i].z < height_min_ || cloud_full_[i].z > height_max_) {
-            return;
-        }
+        // roi.height_min/max: drop ground and ceiling points.
+        const bool inside_height_roi = pt.z >= height_min_ && pt.z <= height_max_;
+        // fasterlio.blind: drop points too close to the sensor (e.g. the robot's own body).
+        // Squared distances are compared to avoid a sqrt.
+        const bool outside_blind_zone = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z > blind_ * blind_;
 
-        if ((abs(cloud_full_[i].x - cloud_full_[i - 1].x) > 1e-7) ||
-            (abs(cloud_full_[i].y - cloud_full_[i - 1].y) > 1e-7) ||
-            (abs(cloud_full_[i].z - cloud_full_[i - 1].z) > 1e-7) &&
-                (cloud_full_[i].x * cloud_full_[i].x + cloud_full_[i].y * cloud_full_[i].y +
-                     cloud_full_[i].z * cloud_full_[i].z >
-                 (blind_ * blind_))) {
+        if (inside_height_roi && outside_blind_zone) {
             is_valid_pt[i] = 1;
         }
-
-        // }
     });
 
-    for (uint i = 1; i < plsize; i++) {
-        if (is_valid_pt[i]) {
-            cloud_out_.points.push_back(cloud_full_[i]);
+    // True if two points are at the same position (within kEps on every axis).
+    auto same_position = [](const PointType &a, const PointType &b) {
+        constexpr float kEps = 1e-7;
+        return std::abs(a.x - b.x) <= kEps && std::abs(a.y - b.y) <= kEps && std::abs(a.z - b.z) <= kEps;
+    };
+
+    // Pass 2 (serial): keep valid points, skipping any that repeat the previous kept point.
+    // Livox drivers can emit the same point twice in a row. This runs serially because each
+    // decision depends on the point kept just before it.
+    for (int i = 0; i < plsize; ++i) {
+        // Filtered out in pass 1 (skipped by downsampling, outside ROI, or in the blind zone).
+        if (!is_valid_pt[i]) {
+            continue;
         }
+
+        // Duplicate of the last point we kept.
+        if (!cloud_out_.empty() && same_position(cloud_full_[i], cloud_out_.points.back())) {
+            continue;
+        }
+
+        cloud_out_.points.push_back(cloud_full_[i]);
     }
 
+    // Unorganized cloud: one row of N points.
     cloud_out_.width = cloud_out_.size();
     cloud_out_.height = 1;
     cloud_out_.is_dense = false;
@@ -184,6 +230,12 @@ void PointCloudPreprocess::VelodyneHandler(const sensor_msgs::msg::PointCloud2::
     pcl::PointCloud<velodyne_ros::Point> pl_orig;
     pcl::fromROSMsg(*msg, pl_orig);
     int plsize = pl_orig.points.size();
+
+    // Nothing to do for an empty scan (the code below reads the first and last point).
+    if (plsize == 0) {
+        return;
+    }
+
     cloud_out_.reserve(plsize);
 
     /*** These variables only works when no point timestamps given ***/
@@ -220,6 +272,12 @@ void PointCloudPreprocess::VelodyneHandler(const sensor_msgs::msg::PointCloud2::
 
         if (!given_offset_time_) {
             int layer = pl_orig.points[i].ring;
+
+            // Ring index must fit the per-ring arrays sized by `scan_line` in the config.
+            if (layer < 0 || layer >= num_scans_) {
+                continue;
+            }
+
             double yaw_angle = atan2(added_pt.y, added_pt.x) * 57.2957;
 
             if (is_first[layer]) {
@@ -246,10 +304,16 @@ void PointCloudPreprocess::VelodyneHandler(const sensor_msgs::msg::PointCloud2::
             time_last[layer] = added_pt.time;
         }
 
-        if (i % point_filter_num_ == 0) {
-            if (added_pt.x * added_pt.x + added_pt.y * added_pt.y + added_pt.z * added_pt.z > (blind_ * blind_)) {
-                cloud_out_.points.push_back(added_pt);
-            }
+        // Downsample, then drop points inside the blind zone.
+        // NOTE: unlike the other LiDAR types, the roi height filter is not applied here;
+        // the Velodyne configs (e.g. default_utbm.yaml) are tuned without it.
+        if (i % point_filter_num_ != 0) {
+            continue;
+        }
+
+        const double range_sq = added_pt.x * added_pt.x + added_pt.y * added_pt.y + added_pt.z * added_pt.z;
+        if (range_sq > blind_ * blind_) {
+            cloud_out_.points.push_back(added_pt);
         }
     }
 

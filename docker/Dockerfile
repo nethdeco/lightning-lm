@@ -3,8 +3,16 @@ FROM ros:humble-perception
 LABEL maintainer="pengfei.guo2001@gmail.com"
 LABEL description="A docker for lightning-lm"
 
-# 环境变量
-ENV ROS_WS=/root/slam_ws 
+# Non-root user; pass the host user at build time:
+#   docker build -t lighting_lm_image \
+#     --build-arg USERNAME=$(whoami) --build-arg USER_UID=$(id -u) --build-arg USER_GID=$(id -g) .
+ARG USERNAME=ros
+ARG USER_UID=1000
+ARG USER_GID=1000
+
+# Environment variables
+ENV USERNAME=${USERNAME} \
+    ROS_WS=/home/${USERNAME}/ros2_ws
 
 RUN printf "deb https://mirrors.ustc.edu.cn/ubuntu/ jammy main restricted universe multiverse\n\
 deb-src https://mirrors.ustc.edu.cn/ubuntu/ jammy main restricted universe multiverse\n\
@@ -17,7 +25,7 @@ deb-src https://mirrors.ustc.edu.cn/ubuntu/ jammy-security main restricted unive
 deb http://archive.canonical.com/ubuntu/ jammy partner\n\
 deb-src http://archive.canonical.com/ubuntu/ jammy partner\n" > /etc/apt/sources.list && \
     \
-    # 现在使用新源更新
+    # Update from the new mirror
     apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
@@ -49,9 +57,12 @@ RUN apt update && apt install -y \
     ros-${ROS_DISTRO}-octomap \
     ros-${ROS_DISTRO}-pinocchio \
     zip \
+    sudo \
+    tmux \
+    net-tools \
     && rm -rf /var/lib/apt/lists/*
 
-# 安装hpp-fcl库
+# Install hpp-fcl
 WORKDIR /tmp
 RUN git clone --recurse-submodules https://github.com/leggedrobotics/hpp-fcl.git && \
     cd hpp-fcl && \
@@ -66,7 +77,7 @@ RUN git clone --recurse-submodules https://github.com/leggedrobotics/hpp-fcl.git
     cd / && \
     rm -rf /tmp/hpp-fcl
 
-# 安装Pangolin库
+# Install Pangolin
 WORKDIR /tmp
 
 RUN git clone --recurse-submodules https://github.com/stevenlovegrove/Pangolin.git && \
@@ -82,14 +93,25 @@ RUN git clone --recurse-submodules https://github.com/stevenlovegrove/Pangolin.g
     cd / && \
     rm -rf /tmp/Pangolin
 
-# 创建 ROS 工作空间
+# Create the non-root user with passwordless sudo.
+# If USER_UID is already taken by another user, remove that user; reuse an existing USER_GID group.
+RUN if existing="$(getent passwd "${USER_UID}" | cut -d: -f1)" && [ -n "${existing}" ]; then \
+      userdel -r "${existing}" 2>/dev/null || userdel "${existing}"; \
+    fi && \
+    if ! getent group "${USER_GID}" >/dev/null; then \
+      groupadd --gid "${USER_GID}" "${USERNAME}"; \
+    fi && \
+    useradd --uid "${USER_UID}" --gid "${USER_GID}" -m -s /bin/bash "${USERNAME}" && \
+    echo "${USERNAME} ALL=(root) NOPASSWD:ALL" > "/etc/sudoers.d/${USERNAME}" && \
+    chmod 0440 "/etc/sudoers.d/${USERNAME}" && \
+    mkdir -p "${ROS_WS}/src" && \
+    chown -R "${USER_UID}:${USER_GID}" "${ROS_WS}"
+
+# Dependencies only: lightning-lm is not built into the image. docker/container_run.sh
+# mounts the local source at ${ROS_WS}/src/lightning-lm; build it in the container.
+USER ${USERNAME}
 WORKDIR ${ROS_WS}
 
-# 一键式构建命令
-RUN /bin/bash -c "mkdir -p src && \
-    source /opt/ros/${ROS_DISTRO}/setup.bash && \
-    git clone https://github.com/gaoxiang12/lightning-lm.git src/lightning-lm&& \
-    colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release && \
-    # 将source命令写入bashrc（持久化配置）
-    echo 'source /${ROS_WS}/install/setup.bash' >> ~/.bashrc && \
-    echo 'source /opt/ros/${ROS_DISTRO}/setup.bash' >> ~/.bashrc"
+# Source ROS and, once built, the workspace in every shell
+RUN echo "source /opt/ros/${ROS_DISTRO}/setup.bash" >> ~/.bashrc && \
+    echo "[ -f ${ROS_WS}/install/setup.bash ] && source ${ROS_WS}/install/setup.bash" >> ~/.bashrc

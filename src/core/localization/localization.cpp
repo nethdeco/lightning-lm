@@ -54,7 +54,10 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
         // lio_->SetUI(ui_);
     }
 
-    lidar_loc_->Init(yaml_path);
+    if (!lidar_loc_->Init(yaml_path)) {
+        LOG(ERROR) << "failed to init lidar localization";
+        return false;
+    }
 
     /// pose graph
     pgo_ = std::make_shared<PGO>();
@@ -129,7 +132,7 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
         LOG(INFO) << "Using OUST 64 Lidar";
     } else if (lidar_type == 4) {
         preprocess_->SetLidarType(LidarType::ROBOSENSE);
-        LOG(INFO) << "Using OUST 64 Lidar";
+        LOG(INFO) << "Using RoboSense Lidar";
     } else {
         LOG(WARNING) << "unknown lidar_type";
     }
@@ -329,7 +332,10 @@ void Localization::ProcessIMUMsg(IMUPtr imu) {
 // }
 
 void Localization::Finish() {
-    lidar_loc_->Finish();
+    // lidar_loc_ is still null if Init() failed before creating it (e.g. bad LIO config).
+    if (lidar_loc_) {
+        lidar_loc_->Finish();
+    }
     if (ui_) {
         ui_->Quit();
     }

@@ -25,8 +25,11 @@ int main(int argc, char** argv) {
     LocSystem::Options opt;
     LocSystem loc(opt);
 
+    // Stop here rather than spinning without a map or with a broken config.
     if (!loc.Init(FLAGS_config)) {
         LOG(ERROR) << "failed to init loc";
+        rclcpp::shutdown();
+        return -1;
     }
 
     /// 默认起点开始定位

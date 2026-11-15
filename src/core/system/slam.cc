@@ -136,17 +136,38 @@ void SlamSystem::StartSLAM(std::string map_name) {
 
 void SlamSystem::SaveMap(const SaveMapService::Request::SharedPtr request,
                          SaveMapService::Response::SharedPtr response) {
-    map_name_ = request->map_id;
+    /// map_id becomes a folder under ./data that is deleted and rewritten, so it must be a
+    /// plain name: an empty id would wipe ./data itself, and '/' or ".." could escape it.
+    const std::string& map_id = request->map_id;
+    if (map_id.empty() || map_id == "." || map_id == ".." || map_id.find('/') != std::string::npos ||
+        map_id.find('\\') != std::string::npos) {
+        LOG(ERROR) << "invalid map_id '" << map_id << "': must be a non-empty name without '/'";
+        response->response = 5;  // invalid map name
+        return;
+    }
+
+    map_name_ = map_id;
     std::string save_path = "./data/" + map_name_ + "/";
 
-    SaveMap(save_path);
-    response->response = 0;
+    if (lio_->GetAllKeyframes().empty()) {
+        LOG(ERROR) << "no keyframes yet, nothing to save";
+        response->response = 3;  // map data is empty
+        return;
+    }
+
+    response->response = SaveMap(save_path) ? 0 : 2;  // 2: grid map (map.yaml) could not be written
 }
 
-void SlamSystem::SaveMap(const std::string& path) {
+bool SlamSystem::SaveMap(const std::string& path) {
     std::string save_path = path;
     if (save_path.empty()) {
         save_path = "./data/" + map_name_ + "/";
+    }
+
+    auto keyframes = lio_->GetAllKeyframes();
+    if (keyframes.empty()) {
+        LOG(ERROR) << "no keyframes yet, nothing to save";
+        return false;
     }
 
     LOG(INFO) << "slam map saving to " << save_path;
@@ -166,7 +187,7 @@ void SlamSystem::SaveMap(const std::string& path) {
     tm_options.map_path_ = save_path;
 
     TiledMap tm(tm_options);
-    SE3 start_pose = lio_->GetAllKeyframes().front()->GetOptPose();
+    SE3 start_pose = keyframes.front()->GetOptPose();
     tm.ConvertFromFullPCD(global_map, start_pose, save_path);
 
     pcl::io::savePCDFileBinaryCompressed(save_path + "/global.pcd", *global_map);
@@ -201,7 +222,7 @@ void SlamSystem::SaveMap(const std::string& path) {
         std::ofstream yamlFile(save_path + "/map.yaml");
         if (!yamlFile.is_open()) {
             LOG(ERROR) << "failed to write map.yaml";
-            return;  // 文件打开失败
+            return false;  // 文件打开失败
         }
 
         try {
@@ -211,7 +232,7 @@ void SlamSystem::SaveMap(const std::string& path) {
             emitter << YAML::Key << "mode" << YAML::Value << "trinary";
             emitter << YAML::Key << "width" << YAML::Value << map.info.width;
             emitter << YAML::Key << "height" << YAML::Value << map.info.height;
-            emitter << YAML::Key << "resolution" << YAML::Value << float(0.05);
+            emitter << YAML::Key << "resolution" << YAML::Value << map.info.resolution;
             std::vector<double> orig{map.info.origin.position.x, map.info.origin.position.y, 0};
             emitter << YAML::Key << "origin" << YAML::Value << orig;
             emitter << YAML::Key << "negate" << YAML::Value << 0;
@@ -223,12 +244,14 @@ void SlamSystem::SaveMap(const std::string& path) {
             yamlFile << emitter.c_str();
             yamlFile.close();
         } catch (...) {
+            LOG(ERROR) << "failed to write map.yaml";
             yamlFile.close();
-            return;
+            return false;
         }
     }
 
     LOG(INFO) << "map saved";
+    return true;
 }
 
 void SlamSystem::ProcessIMU(const lightning::IMUPtr& imu) {

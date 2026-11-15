@@ -37,11 +37,17 @@ int main(int argc, char** argv) {
     options.online_mode_ = false;
 
     loc::Localization loc(options);
-    loc.Init(FLAGS_config, FLAGS_map_path);
+    // Stop here rather than playing the bag without a map or with a broken config.
+    if (!loc.Init(FLAGS_config, FLAGS_map_path)) {
+        LOG(ERROR) << "failed to init loc, check --config and --map_path";
+        loc.Finish();
+        return -1;
+    }
 
     lightning::YAML_IO yaml(FLAGS_config);
     std::string lidar_topic = yaml.GetValue<std::string>("common", "lidar_topic");
     std::string imu_topic = yaml.GetValue<std::string>("common", "imu_topic");
+    std::string livox_topic = yaml.GetValue<std::string>("common", "livox_lidar_topic");
 
     rosbag
         .AddImuHandle(imu_topic,
@@ -56,7 +62,7 @@ int main(int argc, char** argv) {
                                   usleep(1000);
                                   return true;
                               })
-        .AddLivoxCloudHandle("/livox/lidar",
+        .AddLivoxCloudHandle(livox_topic,
                              [&loc](livox_ros_driver2::msg::CustomMsg::SharedPtr cloud) {
                                  loc.ProcessLivoxLidarMsg(cloud);
                                  usleep(1000);

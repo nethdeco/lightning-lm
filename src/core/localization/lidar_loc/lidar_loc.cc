@@ -99,7 +99,13 @@ bool LidarLoc::Init(const std::string& config_path) {
     options_.map_option_.save_dyn_when_unload_ = yaml.GetValue<bool>("maps", "save_dyn_when_unload");
 
     map_ = std::make_shared<TiledMap>(options_.map_option_);
-    map_->LoadMapIndex();
+
+    // Without a map there is nothing to localize against, so report it instead of running blind.
+    if (!map_->LoadMapIndex()) {
+        LOG(ERROR) << "failed to load map from '" << options_.map_option_.map_path_
+                   << "', check system.map_path in the config";
+        return false;
+    }
 
     auto fps = map_->GetAllFP();
     if (!fps.empty()) {
@@ -328,7 +334,8 @@ bool LidarLoc::InitWithFP(CloudPtr input, const SE3& fp_pose) {
         // 添加失败历史记录
         LOG(INFO) << "init failed, score: " << fitness_score;
         fp_init_fail_pose_vec_.emplace_back(fp_pose);
-        fp_last_tried_time_ = 1e-6 * static_cast<double>(input->header.stamp);
+        // header.stamp is in nanoseconds; convert the same way as everywhere else.
+        fp_last_tried_time_ = math::ToSec(input->header.stamp);
     }
     return loc_inited_;
 }
@@ -984,7 +991,11 @@ void LidarLoc::Finish() {
     if (map_) {
         LOG(INFO) << "saving maps";
         update_map_quit_ = true;
-        update_map_thread_.join();
+
+        // The thread is not running if Init() failed or Finish() was already called.
+        if (update_map_thread_.joinable()) {
+            update_map_thread_.join();
+        }
 
         /// 永久保存时，再存储地图
         if (options_.map_option_.policy_ == TiledMap::DynamicCloudPolicy::PERSISTENT &&

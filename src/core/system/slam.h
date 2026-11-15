@@ -62,7 +62,8 @@ class SlamSystem {
     void StartSLAM(std::string map_name);
 
     /// 保存地图，默认保存至./data/地图名/ 下方
-    void SaveMap(const std::string& path = "");
+    /// Returns false if there is nothing to save yet (no keyframes).
+    bool SaveMap(const std::string& path = "");
 
     /// 处理IMU
     void ProcessIMU(const lightning::IMUPtr& imu);

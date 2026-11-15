@@ -10,6 +10,7 @@
 #include "ui/pangolin_window.h"
 #include "wrapper/bag_io.h"
 #include "wrapper/ros_utils.h"
+#include "io/yaml_io.h"
 
 DEFINE_string(input_bag, "", "输入数据包");
 DEFINE_string(config, "./config/default.yaml", "配置文件");
@@ -43,15 +44,20 @@ int main(int argc, char** argv) {
     auto loop = std::make_shared<LoopClosing>();
     loop->Init(FLAGS_config);
 
+    // Topic names come from the config, like the other apps.
+    lightning::YAML_IO yaml(FLAGS_config);
+    std::string lidar_topic = yaml.GetValue<std::string>("common", "lidar_topic");
+    std::string imu_topic = yaml.GetValue<std::string>("common", "imu_topic");
+
     Keyframe::Ptr cur_kf = nullptr;
 
     rosbag
-        .AddImuHandle("imu_raw",
+        .AddImuHandle(imu_topic,
                       [&lio](IMUPtr imu) {
                           lio.ProcessIMU(imu);
                           return true;
                       })
-        .AddPointCloud2Handle("points_raw",
+        .AddPointCloud2Handle(lidar_topic,
                               [&lio, &cur_kf, &loop](sensor_msgs::msg::PointCloud2::SharedPtr cloud) {
                                   lio.ProcessPointCloud2(cloud);
                                   lio.Run();

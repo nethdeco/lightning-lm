@@ -14,7 +14,12 @@ LocSystem::LocSystem(LocSystem::Options options) : options_(options) {
     signal(SIGINT, lightning::debug::SigHandle);
 }
 
-LocSystem::~LocSystem() { loc_->Finish(); }
+LocSystem::~LocSystem() {
+    // loc_ is only created in Init().
+    if (loc_) {
+        loc_->Finish();
+    }
+}
 
 bool LocSystem::Init(const std::string &yaml_path) {
     loc::Localization::Options opt;
