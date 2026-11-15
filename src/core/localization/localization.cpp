@@ -133,6 +133,9 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
     } else if (lidar_type == 4) {
         preprocess_->SetLidarType(LidarType::ROBOSENSE);
         LOG(INFO) << "Using RoboSense Lidar";
+    } else if (lidar_type == 5) {
+        preprocess_->SetLidarType(LidarType::LIVOX360);
+        LOG(INFO) << "Using Livox MID-360 Lidar (PointCloud2)";
     } else {
         LOG(WARNING) << "unknown lidar_type";
     }

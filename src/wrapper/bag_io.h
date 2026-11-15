@@ -59,6 +59,16 @@ class RosbagIO {
      */
     void Go(int sleep_usec = 0);
 
+    /**
+     * Pace playback by the bag's recorded timestamps, like `ros2 bag play --rate`.
+     * 1.0 = real time, 0.5 = half speed, 2.0 = double speed.
+     * 0 or less (default) = play as fast as possible.
+     */
+    RosbagIO &SetPlaybackRate(double rate) {
+        playback_rate_ = rate;
+        return *this;
+    }
+
     /// 通用处理函数
     RosbagIO &AddHandle(const std::string &topic_name, MessageProcessFunction func) {
         process_func_.emplace(topic_name, func);
@@ -131,6 +141,7 @@ class RosbagIO {
     rclcpp::Serialization<livox_ros_driver2::msg::CustomMsg> seri_livox_;
 
     std::string bag_file_;
+    double playback_rate_ = 0;  // see SetPlaybackRate()
     DatasetType dataset_type_ = DatasetType::NCLT;
 };
 }  // namespace lightning

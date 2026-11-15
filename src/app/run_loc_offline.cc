@@ -15,6 +15,7 @@
 
 DEFINE_string(input_bag, "", "输入数据包");
 DEFINE_string(config, "./config/default.yaml", "配置文件");
+DEFINE_double(rate, 0.0, "Playback rate: 1.0 = real time, 0.5 = half speed; 0 = as fast as possible");
 DEFINE_string(map_path, "./data/new_map/", "地图路径");
 
 /// 运行定位的测试
@@ -32,6 +33,7 @@ int main(int argc, char** argv) {
     using namespace lightning;
 
     RosbagIO rosbag(FLAGS_input_bag);
+    rosbag.SetPlaybackRate(FLAGS_rate);  // --rate, 0 = as fast as possible
 
     loc::Localization::Options options;
     options.online_mode_ = false;

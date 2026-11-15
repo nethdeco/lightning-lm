@@ -5,7 +5,9 @@
 #include "bag_io.h"
 
 #include <glog/logging.h>
+#include <chrono>
 #include <filesystem>
+#include <thread>
 #include <rosbag2_cpp/reader.hpp>
 #include <rosbag2_cpp/readers/sequential_reader.hpp>
 
@@ -17,8 +19,28 @@ void RosbagIO::Go(int sleep_usec) {
     rosbag2_cpp::ConverterOptions cv_options{"cdr", "cdr"};
     reader.open({bag_file_, "sqlite3"}, cv_options);
 
+    // Playback pacing: wall-clock time and bag time of the first message.
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point wall_start;
+    int64_t bag_start_ns = -1;
+
     while (reader.has_next()) {
         auto msg = reader.read_next();
+
+        // With a playback rate set, wait until this message is due:
+        // (bag time since first message) / rate must have passed on the wall clock.
+        if (playback_rate_ > 0) {
+            const int64_t bag_ns = msg->time_stamp;  // recorded receive time, ns
+            if (bag_start_ns < 0) {
+                bag_start_ns = bag_ns;
+                wall_start = Clock::now();
+            }
+
+            const auto due = wall_start + std::chrono::nanoseconds(
+                                              static_cast<int64_t>((bag_ns - bag_start_ns) / playback_rate_));
+            std::this_thread::sleep_until(due);
+        }
+
         auto iter = process_func_.find(msg->topic_name);
         if (iter != process_func_.end()) {
             iter->second(msg);

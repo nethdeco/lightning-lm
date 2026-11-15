@@ -1,4 +1,5 @@
 #include "pointcloud_preprocess.h"
+#include <algorithm>
 #include <cmath>
 #include <execution>
 #include <numeric>
@@ -16,13 +17,13 @@ void PointCloudPreprocess::Set(LidarType lid_type, double bld, int pfilt_num) {
 /**
  * Convert a standard ROS PointCloud2 scan into the internal point cloud.
  *
- * Dispatches on `fasterlio.lidar_type` from the config (Ouster, Velodyne or RoboSense).
+ * Dispatches on `fasterlio.lidar_type` from the config (Ouster, Velodyne, RoboSense or Livox MID-360).
  * The handler filters and downsamples the scan into cloud_out_, which is then copied to
  * pcl_out. Each output point carries its time offset within the scan in ms, used later
  * for motion undistortion.
  *
- * Livox scans use the CustomMsg overload below. If lidar_type_ is not a PointCloud2 type
- * (e.g. AVIA), an error is logged and pcl_out receives whatever cloud_out_ held before.
+ * Livox CustomMsg scans (lidar_type 1, AVIA) use the overload below. For a lidar_type with
+ * no PointCloud2 handler an error is logged and pcl_out receives whatever cloud_out_ held before.
  */
 void PointCloudPreprocess::Process(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg, PointCloudType::Ptr &pcl_out) {
     switch (lidar_type_) {
@@ -36,6 +37,11 @@ void PointCloudPreprocess::Process(const sensor_msgs::msg::PointCloud2 ::SharedP
 
         case LidarType::ROBOSENSE:
             RoboSenseHandler(msg);
+            break;
+
+        case LidarType::LIVOX360:
+            // Livox MID-360 driver in PointCloud2 mode instead of CustomMsg.
+            LivoxPointCloud2Handler(msg);
             break;
 
         default:
@@ -135,6 +141,57 @@ void PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg::Shar
     cloud_out_.height = 1;
     cloud_out_.is_dense = false;
     *pcl_out = cloud_out_;
+}
+
+/**
+ * Livox MID-360 scan published as PointCloud2 (lidar_type 5, LIVOX360).
+ * Expected fields: x y z intensity tag line timestamp.
+ *
+ * Same filters as the CustomMsg path: downsampling, blind zone and height ROI.
+ * Each point's absolute timestamp (ns) is turned into an offset from the scan's header
+ * stamp, in ms, which is what the undistortion step expects.
+ */
+void PointCloudPreprocess::LivoxPointCloud2Handler(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
+    cloud_out_.clear();
+    cloud_full_.clear();
+
+    pcl::PointCloud<livox_ros::Point> pl_orig;
+    pcl::fromROSMsg(*msg, pl_orig);
+    cloud_out_.reserve(pl_orig.size());
+
+    // Scan start time in ns; point offsets are measured from here.
+    const double scan_begin_ns = msg->header.stamp.sec * 1e9 + msg->header.stamp.nanosec;
+
+    for (size_t i = 0; i < pl_orig.size(); ++i) {
+        if (i % point_filter_num_ != 0) {
+            continue;
+        }
+
+        const auto &src = pl_orig.points[i];
+
+        // Blind zone (squared distance, avoids a sqrt). Also drops the (0,0,0) no-return points.
+        if (src.x * src.x + src.y * src.y + src.z * src.z < blind_ * blind_) {
+            continue;
+        }
+
+        // Height ROI
+        if (src.z < height_min_ || src.z > height_max_) {
+            continue;
+        }
+
+        PointType pt;
+        pt.x = src.x;
+        pt.y = src.y;
+        pt.z = src.z;
+        pt.intensity = src.intensity;
+        // ns -> ms; clamp in case a point is stamped slightly before the header.
+        pt.time = std::max(0.0, (src.timestamp - scan_begin_ns) / 1e6);
+        cloud_out_.points.push_back(pt);
+    }
+
+    cloud_out_.width = cloud_out_.size();
+    cloud_out_.height = 1;
+    cloud_out_.is_dense = false;
 }
 
 void PointCloudPreprocess::Oust64Handler(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {

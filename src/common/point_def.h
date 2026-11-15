@@ -81,6 +81,31 @@ POINT_CLOUD_REGISTER_POINT_STRUCT(ouster_ros::Point,
 )
 // clang-format on
 
+/// Livox point as published by livox_ros_driver2 in PointCloud2 mode (xfer_format 0).
+/// timestamp is the absolute time of the point in ns.
+namespace livox_ros {
+struct EIGEN_ALIGN16 Point {
+    PCL_ADD_POINT4D
+    float intensity;
+    std::uint8_t tag;
+    std::uint8_t line;
+    double timestamp;
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+};
+}  // namespace livox_ros
+
+// clang-format off
+POINT_CLOUD_REGISTER_POINT_STRUCT(livox_ros::Point,
+                                  (float, x, x)
+                                      (float, y, y)
+                                      (float, z, z)
+                                      (float, intensity, intensity)
+                                      (std::uint8_t, tag, tag)
+                                      (std::uint8_t, line, line)
+                                      (double, timestamp, timestamp)
+)
+// clang-format on
+
 namespace lightning {
 
 /// 各类点云的缩写
