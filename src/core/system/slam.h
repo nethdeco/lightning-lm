@@ -115,6 +115,18 @@ class SlamSystem {
 
     std::string map_name_;  // 地图名
 
+    /// Maps are saved to <map folder>/<run_stamp_>/ (local time at module start,
+    /// month-day-hour-min), and <map folder>/latest points to the newest one.
+    /// system.map_timestamp_folder: false saves directly into <map folder>.
+    bool map_timestamp_folder_ = true;
+
+    /// voxel filter of the saved global.pcd: system.global_map_voxel (on/off, default on) and
+    /// system.global_map_resolution (voxel size [m], default 0.1). Off: all keyframe points are kept.
+    bool global_map_voxel_ = true;
+    float global_map_res_ = 0.1f;
+    std::string run_stamp_;
+    std::string StampedSavePath(const std::string& base_path);
+
     std::shared_ptr<LaserMapping> lio_ = nullptr;       // lio 前端
     std::shared_ptr<LoopClosing> lc_ = nullptr;         // 回环检测
     std::shared_ptr<ui::PangolinWindow> ui_ = nullptr;  // ui

@@ -76,7 +76,8 @@ class LaserMapping {
     /// 如果已经做了预处理，也可以直接处理点云
     void ProcessPointCloud2(CloudPtr cloud);
 
-    void ProcessIMU(const lightning::IMUPtr &msg_in);
+    /// returns false if the sample was rejected by the IMU outlier filter
+    bool ProcessIMU(const lightning::IMUPtr &msg_in);
 
     /// 保存前端的地图
     void SaveMap();
@@ -197,6 +198,18 @@ class LaserMapping {
     double last_timestamp_lidar_ = 0;
     double lidar_end_time_ = 0;
     double last_timestamp_imu_ = -1.0;
+
+    /// IMU outlier filter (drops NaN / spiky samples from a faulty IMU driver,
+    /// ported from faster-lio commit 450864e). fasterlio.imu_outlier_* in the yaml.
+    bool AcceptIMU(const lightning::IMUPtr &imu);
+    bool imu_outlier_filter_en_ = false;
+    double imu_outlier_max_gyro_jump_ = 1.0;  // rad/s, max change between consecutive samples
+    double imu_outlier_max_acc_jump_ = 0.5;   // fraction of |g|, max change between consecutive samples
+    double imu_outlier_acc_norm_ref_ = -1.0;  // running |acc| (same units as the IMU)
+    Vec3d imu_outlier_last_gyro_ = Vec3d::Zero();
+    Vec3d imu_outlier_last_acc_ = Vec3d::Zero();
+    long imu_outlier_rejected_ = 0;
+
     double first_lidar_time_ = 0.0;
     bool lidar_pushed_ = false;
 

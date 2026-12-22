@@ -1,94 +1,94 @@
-# 室外园区 3DGS 重建 PSNR 提升与激光深度贴合调研及分阶段设计方案
+# Outdoor Campus 3DGS Reconstruction: Research on PSNR Improvement and LiDAR Depth Fitting, with a Phased Design
 
-- **日期**：2026-12-09
-- **目标场景**：室外大尺度园区 / 校园场景（`S3E-Campus`、`VBR-Campus`、`UoSM-Campus`、`A+小区` 等）
-- **设计约束**：**不建模天空几何**（`skybox_points_num = 0`，PLY 资产中不生成天空球壳或半空天空浮尘，保持 3D 建图资产干净紧凑、深度无天空污染）
-- **涉及代码**：
+- **Date**: 2026-12-09
+- **Target scenes**: large-scale outdoor campus / university scenes (`S3E-Campus`, `VBR-Campus`, `UoSM-Campus`, `A+ residential area`, etc.)
+- **Design constraint**: **do not model sky geometry** (`skybox_points_num = 0`; no sky sphere shell or mid-air sky floaters are generated in the PLY asset, keeping the 3D map asset clean and compact and the depth free of sky contamination)
+- **Code involved**:
   - `src/core/gs3d/depth_completer.{h,cpp}`
   - `src/core/gs3d/ndt_anchor.{h,cc}`
-  - `src/core/gs3d/camera.h`、`src/core/gs3d/gs_params.h`、`src/core/gs3d/gs_mapping.cc`
+  - `src/core/gs3d/camera.h`, `src/core/gs3d/gs_params.h`, `src/core/gs3d/gs_mapping.cc`
   - `src/core/gs3d/gaussian.{h,cpp}`
   - `src/core/gs3d/planar_atlas.{h,cc}`
   - `src/core/gs3d/rasterizer/cuda_rasterizer/{rasterizer_impl.h,rasterizer_impl.cu,backward.h,backward.cu}`
 
 ---
 
-## 1. 现状诊断与根因定位
+## 1. Current-state diagnosis and root causes
 
-结合 `data/s3e_campus_gs/`（Val PSNR 20.49 dB、高斯膨胀至 300.5 万、`vs 5cm LiDAR` 深度误差 MAE 2.65–4.79 m / RMSE 4.52–7.97 m）与 `data/vbr_campus_train1_04_gs/`（Val PSNR 24.38 dB）的实测日志、训练曲线及 `stage1_vis` / `stage2_vis` 逐帧对比图，定位出 5 项核心瓶颈：
+Based on the measured logs, training curves and per-frame `stage1_vis` / `stage2_vis` comparison images of `data/s3e_campus_gs/` (Val PSNR 20.49 dB, Gaussians bloated to 3.005 million, depth error `vs 5cm LiDAR` MAE 2.65–4.79 m / RMSE 4.52–7.97 m) and `data/vbr_campus_train1_04_gs/` (Val PSNR 24.38 dB), 5 core bottlenecks were identified:
 
-1. **PromptDA 前处理 Voronoi 无限扩散污染天空（P0）**：
-   - `src/core/gs3d/depth_completer.cpp` 的 `buildDensePromptDepth` 对所有无激光回波像素执行无界 `cv::distanceTransform` 最近邻填充，导致近景路灯杆/树冠深度（3–8 m）灌满整片天空区域。
-   - `src/core/gs3d/ndt_anchor.cc` 的 Step-3 Free 盲区补全随后在天空区生成大量 3–10 m 半空浮尘（`s3e_campus` 单帧可见 `Free=103,054`，远超 `Planar=67,382`），同时破坏跨视角 PSNR 与深度精度。
-2. **Stage-2 丢弃 5 cm 激光真值深度监督，且天空穹顶拉爆期望深度（P0）**：
-   - `src/core/gs3d/gs_mapping.cc` 将 `promptda_map` 直接作为 `cam->original_depth_`，丢弃了精确的 5 cm `map_depth`；而 `promptda_map` 自身相对 5 cm 地图已有 2.34 m MAE。
-   - `R = 450 m` 天空球壳参与 Alpha-blending 深度积分，树梢/建筑边缘只要存在 5% 残余透射率，期望深度即被拉偏 `+22.5 m`。
-   - 深度损失采用线性米制 Huber 且在 `t >= 0.6` 衰减至 0.25×，导致多场景后期 `ema_depth` 反而回升（`s3e`: 0.384 → 0.424，`vbr`: 0.415 → 0.485）。
-3. **CUDA 归一化期望深度反向传播前后向不自洽（P0）**：
-   - `forward.cu` 输出归一化期望深度 $D_{\text{norm}} = \frac{\sum w_i z_i}{1 - T_{\text{final}}}$，`rasterizer_impl.cu` 将归一化结果存入 `imgState.pixel_depth`。
-   - `backward.cu` 却用归一化 `pixel_depth` 直接减去未归一化前缀和 `sampled_ad`，并遗漏 $1/(1-T_{\text{final}})$ 缩放与商法则对 $T_{\text{final}}$ 的偏导项，导致所有半透明像素（边缘、稀疏初始化、PlanarAtlas 前景层）深度梯度有偏。
-4. **地面混叠、坡地适配不足与动态目标干扰（P1）**：
-   - `planar_atlas.cc` 硬编码 `g_mu.z() < 0.8` 判定地面，无法适配高程起伏 >1 m 的室外园区坡道与广场；大跨度缓坡合并后易超 RMS 阈值被剔除。
-   - 掠射角路面缺乏 Mip-Splatting 抗混叠滤波；行人/车辆等动态目标无掩码抑制，产生鬼影和路面浮空深度块。
-5. **室外逆光/阴影动态范围超出全局 3×4 曝光上限（P1）**：
-   - `gaussian.cpp` 中逐帧仿射曝光 `delta_e` 限幅 `[-0.18, 0.18]` 且空间均匀，无法表达同帧强逆光天空与树荫暗部的局部色调差异。
-
----
-
-## 2. 元素级治理策略（无天空建模原则）
-
-### 2.1 天空（不建模天空，彻底清理天空浮尘）与动态行人（SAM 3 语义剔除）
-- **禁用天空球壳**：室外园区默认 `skybox_points_num: 0`，PLY 地图资产只包含真实三维静态场景。
-- **SAM 3 离线批量语义分割（主路径，`use_sam3_masks: true`）**：
-  - 独立 Worker 脚本 `scripts/sam3_mask_worker.py`（运行于隔离环境 `/data/gaoxiang/Code/starVLA/.venv-sam3/bin/python` + 本地权重 `/data/gaoxiang/Code/starVLA/playground/Pretrained/sam3`，`HF_HUB_OFFLINE=1`），由 C++ `gs_mapping.cc` 在 Stage-1 自动批量调用并在退出后释放 100% 显存（结果缓存于 `<save_path>/sam3_cache/` 自动复用）；
-  - 单批次共享 `model.get_vision_features()` 视觉编码特征，同时输出精准的 `sky_mask`（`"sky"`）与 `dynamic_mask`（`"person"`，经 5 px 椭圆膨胀覆盖边缘与脚底微影）；
-  - 若未启用 SAM 3，自动回退至零依赖几何+光度天空估计 `NDTAnchorMap::EstimateSkyMask`。
-- **天空 vs 行人的核心差异化处理**：
-  1. **PromptDA 防污染**：`sky_mask` 填远景 `d_far = clamp(1.25 * p98_lidar, 35m, 65m)`；`dynamic_mask` 像素清除单帧/地图激光深度，防行人测距干扰背景。
-  2. **初始子高斯与 `PlanarAtlas` 隔离**：
-     - `Planar` 射线着色、最佳视角投票与 `PlanarAtlas` 热启动均跳过 `dynamic_mask`，杜绝行人衣色/影子烤入路面；
-     - `Linear/Volumetric` 跳过落在 `dynamic_mask` 内的观测帧（仅出现在行人区的动点自动丢弃）；
-     - Step-3 Free 补全同时跳过 `sky_mask` 与 `dynamic_mask`。
-  3. **Stage-2 训练（关键差异）**：
-     - `sky_mask` 与 `dynamic_mask` 均屏蔽 RGB/SSIM/Grad 梯度与 Tier-1/Tier-2 深度监督；
-     - **仅对 `sky_mask & ~dynamic_mask` 施加空域透射率惩罚** $\mathcal{L}_{\text{sky-empty}} = \lambda_{\text{sky}}\cdot\text{mean}_{\text{sky}}(1 - T_{\text{final}})$（天空保持干净透明）；**绝不对 `dynamic_mask` 施加 `T_final -> 1`**，让行人背后的真实静态路面与建筑由其他无遮挡视角自然补全填实！
-  4. **评测汇报**：同步输出 **FG_PSNR(Static, Non-Sky)**（剔除天空与动态行人）与 **Full PSNR / SSIM / LPIPS**。
-
-### 2.2 地面与平坦大表面（升级 `PlanarAtlas` + 抗混叠）
-- **轨迹相对高程判定**：根据最近相机/关键帧高程判定地面（`mu.z < cam_z + 0.25 && mu.z > cam_z - 4.5` 且 $|n_z| > 0.85$），替代硬编码 `g_mu.z() < 0.8`。
-- **空间跨度限幅（Piecewise Planar Super-Planes）**：BFS 共面生长限制单个大平面最大跨度（如 `max_plane_span_m = 25 m`），使室外园区缓坡路面自动切分为多块低 RMS 分片贴图。
-- **Phase 1/2 进阶**：为 `PlanarAtlas` 引入多级 Mipmap，并在 3DGS 光栅化器引入 Mip-Splatting（3D 平滑 + 2D Mip 核）。
-
-### 2.3 动态目标与植被（Phase 1/2）
-- 离线引入轻量动态目标掩码（行人/车辆）或训练中期基于跨视角残差的鲁棒 IRLS 降权（SpotLessSplats 思路），抑制动态鬼影；
-- 对 `VOLUMETRIC` 与 `FREE` 高斯增加最大物理尺度剪枝与异常长宽比剪枝，防止树冠和盲区膨胀出巨大半透明雾团。
+1. **Unbounded Voronoi spreading in the PromptDA pre-processing contaminates the sky (P0)**:
+   - `buildDensePromptDepth` in `src/core/gs3d/depth_completer.cpp` performs an unbounded `cv::distanceTransform` nearest-neighbor fill for all pixels without a LiDAR return, so the depth of near street lamps / tree crowns (3–8 m) floods the entire sky region.
+   - The Step-3 Free blind-spot completion in `src/core/gs3d/ndt_anchor.cc` then generates large numbers of mid-air floaters at 3–10 m in the sky (a single `s3e_campus` frame shows `Free=103,054`, far more than `Planar=67,382`), damaging both cross-view PSNR and depth accuracy.
+2. **Stage-2 discards the 5 cm LiDAR ground-truth depth supervision, and the sky dome blows up the expected depth (P0)**:
+   - `src/core/gs3d/gs_mapping.cc` uses `promptda_map` directly as `cam->original_depth_`, discarding the accurate 5 cm `map_depth`; `promptda_map` itself already has 2.34 m MAE relative to the 5 cm map.
+   - The `R = 450 m` sky sphere shell takes part in the alpha-blending depth integral: as long as tree tops / building edges have 5% residual transmittance, the expected depth is biased by `+22.5 m`.
+   - The depth loss uses a linear metric Huber and decays to 0.25× at `t >= 0.6`, so in many scenes `ema_depth` actually rises again late in training (`s3e`: 0.384 → 0.424, `vbr`: 0.415 → 0.485).
+3. **Forward/backward inconsistency in back-propagation of the CUDA normalized expected depth (P0)**:
+   - `forward.cu` outputs the normalized expected depth $D_{\text{norm}} = \frac{\sum w_i z_i}{1 - T_{\text{final}}}$, and `rasterizer_impl.cu` stores the normalized result in `imgState.pixel_depth`.
+   - `backward.cu`, however, subtracts the unnormalized prefix sum `sampled_ad` directly from the normalized `pixel_depth`, and omits the $1/(1-T_{\text{final}})$ scaling and the quotient-rule term for the derivative with respect to $T_{\text{final}}$, so the depth gradients of all semi-transparent pixels (edges, sparse initialization, PlanarAtlas foreground layer) are biased.
+4. **Ground aliasing, poor slope handling and interference from dynamic objects (P1)**:
+   - `planar_atlas.cc` hard-codes `g_mu.z() < 0.8` to classify ground, which cannot handle outdoor campus ramps and plazas with elevation changes >1 m; long gentle slopes easily exceed the RMS threshold after merging and are discarded.
+   - Grazing-angle road surfaces lack Mip-Splatting anti-aliasing; dynamic objects such as pedestrians / vehicles have no mask suppression, producing ghosting and floating depth blobs above the road.
+5. **Outdoor backlight/shadow dynamic range exceeds the global 3×4 exposure model (P1)**:
+   - The per-frame affine exposure `delta_e` in `gaussian.cpp` is limited to `[-0.18, 0.18]` and spatially uniform, so it cannot represent local tone differences between a strongly backlit sky and dark tree shade in the same frame.
 
 ---
 
-## 3. 让 3DGS 深度紧密贴合建图深度测量的技术体系
+## 2. Per-element treatment strategy (no-sky-modeling principle)
 
-### 3.1 Phase 0（立即实施）
-1. **双层解耦深度监督（Dual-Tier Depth Supervision）**：
-   - **Tier-1（5 cm 激光建图真值 `lidar_depth_ = map_depth ∪ planar_depth`）**：排除天空与深度跳变边缘，采用 **Log-Depth + 温和 Huber 复合损失**：
+### 2.1 Sky (not modeled, sky floaters fully cleaned) and dynamic pedestrians (removed with SAM 3 semantics)
+- **Disable the sky sphere shell**: outdoor campuses default to `skybox_points_num: 0`; the PLY map asset contains only the real 3D static scene.
+- **SAM 3 offline batch semantic segmentation (main path, `use_sam3_masks: true`)**:
+  - A standalone worker script `scripts/sam3_mask_worker.py` (running in the isolated environment `/data/gaoxiang/Code/starVLA/.venv-sam3/bin/python` + local weights `/data/gaoxiang/Code/starVLA/playground/Pretrained/sam3`, `HF_HUB_OFFLINE=1`) is called automatically in batches by the C++ `gs_mapping.cc` during Stage-1 and releases 100% of GPU memory on exit (results are cached in `<save_path>/sam3_cache/` and reused automatically);
+  - Each batch shares the visual encoder features of `model.get_vision_features()` and outputs both an accurate `sky_mask` (`"sky"`) and a `dynamic_mask` (`"person"`, dilated with a 5 px ellipse to cover edges and small shadows at the feet);
+  - If SAM 3 is not enabled, it falls back automatically to the dependency-free geometric + photometric sky estimate `NDTAnchorMap::EstimateSkyMask`.
+- **Key differences between sky and pedestrian handling**:
+  1. **Preventing PromptDA contamination**: `sky_mask` pixels are filled with a far depth `d_far = clamp(1.25 * p98_lidar, 35m, 65m)`; for `dynamic_mask` pixels the single-frame / map LiDAR depth is cleared, so pedestrian ranges do not disturb the background.
+  2. **Isolating initial child Gaussians and `PlanarAtlas`**:
+     - `Planar` ray coloring, best-view voting and the `PlanarAtlas` warm start all skip `dynamic_mask`, so pedestrian clothing colors / shadows are never baked into the road;
+     - `Linear/Volumetric` skip observation frames falling inside `dynamic_mask` (moving points seen only in pedestrian regions are discarded automatically);
+     - Step-3 Free completion skips both `sky_mask` and `dynamic_mask`.
+  3. **Stage-2 training (the key difference)**:
+     - Both `sky_mask` and `dynamic_mask` block RGB/SSIM/Grad gradients and Tier-1/Tier-2 depth supervision;
+     - **Only `sky_mask & ~dynamic_mask` gets an empty-space transmittance penalty** $\mathcal{L}_{\text{sky-empty}} = \lambda_{\text{sky}}\cdot\text{mean}_{\text{sky}}(1 - T_{\text{final}})$ (keeping the sky clean and transparent); **never apply `T_final -> 1` to `dynamic_mask`**, so the real static road and buildings behind pedestrians are filled in naturally from other unoccluded views!
+  4. **Evaluation reporting**: report both **FG_PSNR(Static, Non-Sky)** (excluding sky and dynamic pedestrians) and **Full PSNR / SSIM / LPIPS**.
+
+### 2.2 Ground and flat large surfaces (upgraded `PlanarAtlas` + anti-aliasing)
+- **Trajectory-relative elevation test**: classify ground relative to the elevation of the nearest camera/keyframe (`mu.z < cam_z + 0.25 && mu.z > cam_z - 4.5` and $|n_z| > 0.85$), replacing the hard-coded `g_mu.z() < 0.8`.
+- **Spatial extent limit (Piecewise Planar Super-Planes)**: BFS coplanar growing limits the maximum extent of a single large plane (e.g. `max_plane_span_m = 25 m`), so gentle campus slopes are automatically split into several low-RMS textured pieces.
+- **Phase 1/2 advanced work**: introduce multi-level mipmaps for `PlanarAtlas`, and Mip-Splatting (3D smoothing + 2D mip kernel) in the 3DGS rasterizer.
+
+### 2.3 Dynamic objects and vegetation (Phase 1/2)
+- Introduce lightweight offline dynamic object masks (pedestrians/vehicles), or robust IRLS down-weighting based on cross-view residuals in mid-training (SpotLessSplats idea), to suppress dynamic ghosting;
+- Add maximum physical scale pruning and abnormal aspect-ratio pruning for `VOLUMETRIC` and `FREE` Gaussians, to stop tree crowns and blind spots from bloating into huge semi-transparent fog blobs.
+
+---
+
+## 3. Techniques for making 3DGS depth fit the mapping depth measurements closely
+
+### 3.1 Phase 0 (implement immediately)
+1. **Dual-Tier Depth Supervision (decoupled)**:
+   - **Tier-1 (5 cm LiDAR map ground truth `lidar_depth_ = map_depth ∪ planar_depth`)**: excluding sky and depth-discontinuity edges, use a **Log-Depth + mild Huber composite loss**:
      $$\mathcal{L}_{\text{lidar}} = 0.6 \cdot |\log(\hat{D} + \epsilon) - \log(D_{\text{lidar}} + \epsilon)| + 0.4 \cdot \text{Huber}_{0.25}(\hat{D} - D_{\text{lidar}})$$
-     权重 `lambda_lidar_depth`（默认 `0.08`）后期仅缓降至 `0.6×`，杜绝后期深度反弹；
-   - **Tier-2（PromptDA 稠密先验，仅限非激光、非天空区域）**：保留弱权重 Log-Depth + 深度梯度一致性监督，不覆盖真实激光测量，也不污染天空。
-2. **修复 CUDA 归一化期望深度反向传播**：
-   - 在 `ImageState` 中保存 `pixel_final_T`，在 `PerGaussianRenderCUDA` 中严格按商法则反传：
+     The weight `lambda_lidar_depth` (default `0.08`) decays only gently to `0.6×` late in training, preventing the late depth rebound;
+   - **Tier-2 (PromptDA dense prior, only in non-LiDAR, non-sky regions)**: keep a weakly weighted Log-Depth + depth-gradient consistency supervision that neither overrides real LiDAR measurements nor contaminates the sky.
+2. **Fix the back-propagation of the CUDA normalized expected depth**:
+   - Save `pixel_final_T` in `ImageState`, and back-propagate strictly by the quotient rule in `PerGaussianRenderCUDA`:
      $$\frac{\partial L}{\partial D_{\text{raw}}} = \frac{1}{1 - T_{\text{final}}}\frac{\partial L}{\partial D_{\text{norm}}}, \qquad \Delta\left(\frac{\partial L}{\partial T_{\text{final}}}\cdot T_{\text{final}}\right) = \frac{D_{\text{norm}}\cdot T_{\text{final}}}{1 - T_{\text{final}}}\frac{\partial L}{\partial D_{\text{norm}}}$$
-     并将 `Shared_pixels_depth` 还原为未归一化 $D_{\text{raw}} = D_{\text{norm}}(1 - T_{\text{final}})$。
-3. **尺度与长宽比浮尘剪枝**：在 `densifyAndPruneNDT` 清理超大尺度（如 Free `> 0.8 m`、Anchored `> 0.5 m`）和极端细长针状浮尘。
+     and restore `Shared_pixels_depth` to the unnormalized $D_{\text{raw}} = D_{\text{norm}}(1 - T_{\text{final}})$.
+3. **Scale and aspect-ratio floater pruning**: in `densifyAndPruneNDT`, remove oversized Gaussians (e.g. Free `> 0.8 m`, Anchored `> 0.5 m`) and extremely elongated needle-like floaters.
 
-### 3.2 Phase 1–2（进阶规划）
-- **Phase 1**：Bilateral Grid 局部色调/曝光补偿（替代全局 3×4 仿射）、动态物体瞬态鲁棒掩码、`PlanarAtlas` 多级 Mipmap。
-- **Phase 2**：RaDe-GS / PGSR 射线-高斯平面精确深度 + **Median Depth（$T=0.5$）** + **Depth Distortion Loss** + **LiDAR Free-Space 空域雕空惩罚** + Mip-Splatting / AbsGS 增密。
+### 3.2 Phase 1–2 (advanced plan)
+- **Phase 1**: Bilateral Grid local tone/exposure compensation (replacing the global 3×4 affine), robust transient masks for dynamic objects, multi-level mipmaps for `PlanarAtlas`.
+- **Phase 2**: RaDe-GS / PGSR exact ray-Gaussian-plane depth + **Median Depth ($T=0.5$)** + **Depth Distortion Loss** + **LiDAR Free-Space carving penalty** + Mip-Splatting / AbsGS densification.
 
 ---
 
-## 4. 分阶段验证指标
+## 4. Phased verification metrics
 
-| 阶段 | 核心交付 | 验收目标（`S3E-Campus` / `VBR-Campus`） |
+| Phase | Core deliverables | Acceptance targets (`S3E-Campus` / `VBR-Campus`) |
 | :--- | :--- | :--- |
-| **Phase 0** | 天空掩码与有界 Voronoi 修复、Dual-Tier 激光深度监督、CUDA 归一化深度反向修复、浮尘尺度剪枝、`PlanarAtlas` 坡地适配 | 1. 深度梯度有限差分相对误差 `< 1e-3`；<br>2. 天空无浮空高斯、PLY 无天空球；<br>3. `vs 5cm LiDAR` 深度 MAE 大幅下降（目标 `< 0.5–0.8 m`），Non-Sky PSNR 显著提升且高斯数更精简。 |
-| **Phase 1** | Bilateral Grid 局部曝光、动态目标鲁棒掩码、PlanarAtlas Mipmap | 逆光/阴影与动态行人区域误差显著下降，Novel PSNR 再升 `+1.0 ~ +2.0 dB`。 |
-| **Phase 2** | RaDe-GS 射线交点深度 + Median Depth + Distortion Loss + Free-Space 雕空 + Mip-Splatting / AbsGS | `vs 5cm LiDAR` 深度 MAE 压至 `0.10–0.25 m`，掠射角地面无针状混叠。 |
+| **Phase 0** | Sky mask and bounded Voronoi fix, Dual-Tier LiDAR depth supervision, CUDA normalized-depth backward fix, floater scale pruning, `PlanarAtlas` slope handling | 1. Relative finite-difference error of depth gradients `< 1e-3`;<br>2. No floating Gaussians in the sky, no sky sphere in the PLY;<br>3. Large drop in depth MAE `vs 5cm LiDAR` (target `< 0.5–0.8 m`), clearly higher Non-Sky PSNR with fewer Gaussians. |
+| **Phase 1** | Bilateral Grid local exposure, robust dynamic-object masks, PlanarAtlas mipmaps | Clearly lower error in backlit/shadowed and dynamic-pedestrian regions; Novel PSNR up by another `+1.0 ~ +2.0 dB`. |
+| **Phase 2** | RaDe-GS ray-intersection depth + Median Depth + Distortion Loss + Free-Space carving + Mip-Splatting / AbsGS | Depth MAE `vs 5cm LiDAR` down to `0.10–0.25 m`; no needle-like aliasing on grazing-angle ground. |

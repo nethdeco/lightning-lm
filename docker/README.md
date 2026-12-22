@@ -1,40 +1,96 @@
 # lightning-lm Docker
 
-这是为 lightning-lm 项目准备的 Docker 指南，分为构建和运行两部分
+Docker environment for lightning-lm: ROS 2 Humble with all dependencies of
+lightning-lm (PCL, OpenCV, glog/gflags, yaml-cpp, TBB, Pangolin 0.9.3, RViz 2).
+The image does **not** contain the lightning-lm source: the package is mounted
+into the container at `/ros2_map_ws/src/lightning-lm` and built there.
 
-## 构建
+- Image: `ros2-humble-lightning-lm-env`
+- Throw-away container (`docker_run.sh`, `--rm`): `ros2-humble-lightning-lm-run`
+- Persistent container (`container_run.sh`): `ros2-humble-lightning-lm-cont`
 
-可以在本地构建或者在云端构建然后拉取，如果需要在本地构建，则在安装好docker环境之后执行
+The container runs as your host user (same name, uid and gid) with
+passwordless sudo, so files written to the mounted folders belong to you.
 
-```bash
-cd docker
-docker build -t lighting_lm_image .
-```
-
-经过若干分钟的构建（这个过程会持续半个小时以上，甚至有失败的可能），就可以完成在本地的镜像构建，当然您也可以自行指定构建出的镜像的名称
-
-## 云端镜像拉取
-
-为了方便大家快速使用，本人基于腾讯云完成了镜像的构建和托管，并且向大家开放下载，因为镜像源为国内源，所以可以以非常快的速度拉取，甚至可以实现两分钟内拉取并成功运行，这里给出拉取指令
+## Build the image
 
 ```bash
-docker pull docker.cnb.cool/gpf2025/slam:demo
+docker/docker_build.sh               # build ros2-humble-lightning-lm-env
+docker/docker_build.sh --no-cache    # full rebuild without the docker cache
+APT_MIRROR=https://mirrors.ustc.edu.cn/ubuntu/ docker/docker_build.sh   # optional apt mirror
 ```
 
-同时给出存放镜像的[腾讯云网站](https://cnb.cool/gpf2025/slam/-/packages/docker/slam)，便于大家查看版本号变化
+The build context is the package root; `.dockerignore` sends only
+`package.xml` and `thirdparty/Pangolin-0.9.3.zip`.
 
-## 容器运行
+## Run
 
-当有了镜像之后就可以运行，这里建议大家将下载好的数据集挂载到容器上，这样容器中就可以播放对应的数据，并且不需要进行复制操作，这里给出运行指令及指令的解释
+### Throw-away container (`--rm`)
+
+The package is compiled only with `--build`. The container always stays open
+with a shell afterwards (also if the build or the program fails); `exit`
+leaves and removes it.
 
 ```bash
-docker run -it --rm \
-    -e "DISPLAY=$DISPLAY" \ #可视化用
-    -v "/tmp/.X11-unix:/tmp/.X11-unix:rw" \ #可视化用
-    -v "$HOME/.Xauthority:/root/.Xauthority:rw" \ #可视化用
-    -v "$(pwd)/nclt.db3:/tmp/nclt.db3" \ #将本地数据包挂载到镜像中使用，根据具体情况来
-    --gpus all \ #使用主机GPU
-    -e "QT_X11_NO_MITSHM=1"  \#可视化用
-    --network=host  \
-    docker.cnb.cool/gpf2025/slam:demo #要运行的镜像名
+docker/docker_run.sh                          # shell (cwd /ros2_map_ws), no build
+docker/docker_run.sh --build                  # build, then shell
+docker/docker_run.sh <exe> [args...]          # `ros2 run lightning <exe> [args...]`, then shell
+docker/docker_run.sh --build <exe> [args...]  # build first, then as above
+
+# another shell in the running throw-away container
+docker exec -it ros2-humble-lightning-lm-run /entrypoint.sh bash
 ```
+
+Examples (run from the package folder in the container, so `./config/...` works):
+
+```bash
+docker/docker_run.sh --build run_slam_offline --config ./config/default_nclt.yaml --input_bag /datalogs/<bag>.db3
+docker/docker_run.sh run_slam_online --config ./config/default_nclt.yaml
+docker/docker_run.sh run_loc_online --config ./config/default_nclt.yaml
+```
+
+### Persistent container
+
+```bash
+docker/container_run.sh            # create + start the container, open a shell (-d: background only)
+docker/login.sh                    # another shell (starts the container if stopped); login.sh <cmd> runs a command
+docker/start_container.sh          # start it again (e.g. after a reboot)
+docker/stop_container.sh           # stop it (kept)
+docker/stop_delete_container.sh    # stop and remove it (image and build cache are kept)
+```
+
+## Build lightning-lm in the container
+
+The 3DGS module needs CUDA + LibTorch + TensorRT, which are not in the image,
+so build with `ENABLE_3DGS=OFF`:
+
+```bash
+cd /ros2_map_ws
+colcon build --packages-select lightning --cmake-args \
+  -DCMAKE_BUILD_TYPE=Release -DENABLE_3DGS=OFF
+source install/setup.bash
+```
+
+## Mounts
+
+| Host                                  | Container                          |
+|---------------------------------------|------------------------------------|
+| `<package>`                           | `/ros2_map_ws/src/lightning-lm`    |
+| `<package>/docker/tmp/ws/{build,install,log}` | `/ros2_map_ws/{build,install,log}` |
+| `/home/$USER/datalogs` (`LIGHTNING_DATALOGS`) | `/datalogs`                |
+| `/tmp/.X11-unix`                      | `/tmp/.X11-unix` (RViz / Pangolin UI) |
+| `/etc/localtime` (read-only)          | `/etc/localtime`                   |
+
+ROS logs go to `<package>/docker/tmp/ros_log`. `ROS_DOMAIN_ID` is taken from
+the host shell (default 0).
+
+## Environment variables
+
+| Variable               | Default                          | Used by |
+|------------------------|----------------------------------|---------|
+| `LIGHTNING_IMAGE`      | `ros2-humble-lightning-lm-env`   | all scripts |
+| `LIGHTNING_CONTAINER`  | `ros2-humble-lightning-lm-cont`  | persistent container scripts |
+| `LIGHTNING_RUN_CONTAINER` | `ros2-humble-lightning-lm-run` | `docker_run.sh` |
+| `LIGHTNING_DATALOGS`   | `/home/$USER/datalogs`           | `docker_run.sh`, `container_run.sh` |
+| `LIGHTNING_ROS_DISTRO` | `humble`                         | `docker_build.sh` |
+| `APT_MIRROR`           | (Ubuntu archive)                 | `docker_build.sh` |

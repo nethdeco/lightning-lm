@@ -1,6 +1,6 @@
 # Lightning-LM
 
-[English](./README.md) | 中文
+[Quick start (this fork)](./README.md) | [English](./README_EN.md) | 中文
 
 Lightning-Speed Lidar Localization and Mapping
 
@@ -454,7 +454,7 @@ python3 ./scripts/fuse_l2_imu_poses.py \
 | `Oxford Spires bodleian-library-02` | `config/default_oxford_spires_gs.yaml` | 2,441k | **FG 26.72 dB / 0.772 / 0.1556** | — *(dep 0.055)* |
 | `A+小区` (自采 625 m 机器狗, 1280×1024) | `results/a_plus_l2hf_1280_20261211.yaml` | 2,465k | **FG 19.19 dB** (`@640` **19.89 dB**) / 0.386 / 0.4352 | — |
 
-详细实验记录与消融分析见 `results/` 目录下的评测报告（如 [results/benchmark_comparison_20261208.md](./results/benchmark_comparison_20261208.md)、[results/p1_23_eval_20261210_report.md](./results/p1_23_eval_20261210_report.md)、[results/oxford_spires_4seq_benchmark_20261210.md](./results/oxford_spires_4seq_benchmark_20261210.md)、[results/a_plus_p0p1_20261210_report.md](./results/a_plus_p0p1_20261210_report.md)）。
+详细实验记录与消融分析见 `results/` 目录下的评测报告（如 [results/a_plus_p0p1_20261210_report.md](./results/a_plus_p0p1_20261210_report.md)）。
 
 #### 5. 与 Gaussian-LIC / Gaussian-LIC2 基线横向对比（FAST-LIVO2 In-Sequence Novel View）
 

@@ -12,7 +12,9 @@
 
 namespace lightning {
 
-enum class LidarType { AVIA = 1, VELO32 = 2, OUST64 = 3, ROBOSENSE = 4 };
+/// AVIA: Livox CustomMsg; LIVOX_MID360: Livox driver PointCloud2 (x y z intensity
+/// tag line timestamp), e.g. Mid-360 with xfer_format 0 (faster-lio lidar_type 6)
+enum class LidarType { AVIA = 1, VELO32 = 2, OUST64 = 3, ROBOSENSE = 4, LIVOX_MID360 = 5 };
 
 /**
  * point cloud preprocess
@@ -52,6 +54,7 @@ class PointCloudPreprocess {
     void Oust64Handler(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg);
     void RoboSenseHandler(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg);
     void VelodyneHandler(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg);
+    void LivoxMid360Handler(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg);
 
     PointCloudType cloud_full_, cloud_out_;
 

@@ -19,6 +19,7 @@
 #include <pcl/io/pcd_io.h>
 #include <yaml-cpp/yaml.h>
 #include <algorithm>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -30,6 +31,42 @@ namespace lightning {
 SlamSystem::SlamSystem(lightning::SlamSystem::Options options) : options_(options) {
     /// handle ctrl-c
     signal(SIGINT, lightning::debug::SigHandle);
+
+    /// name of the map sub-folder of this run: local time at start, month-day-hour-min
+    std::time_t now = std::time(nullptr);
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%m-%d-%H-%M", std::localtime(&now));
+    run_stamp_ = stamp;
+}
+
+std::string SlamSystem::StampedSavePath(const std::string& base_path) {
+    if (!map_timestamp_folder_ || run_stamp_.empty()) {
+        return base_path;
+    }
+
+    // <base>/<MM-DD-HH-MM>/ ; repeated saves in the same run overwrite this folder
+    std::string base = base_path;
+    while (base.size() > 1 && base.back() == '/') {
+        base.pop_back();
+    }
+    const std::filesystem::path base_dir(base);
+    const std::filesystem::path stamped = base_dir / run_stamp_;
+
+    // <base>/latest -> <MM-DD-HH-MM> (relative link), e.g. for system.map_path of localization
+    std::error_code ec;
+    std::filesystem::create_directories(stamped, ec);
+    const std::filesystem::path latest = base_dir / "latest";
+    if (std::filesystem::is_symlink(latest, ec) || !std::filesystem::exists(latest, ec)) {
+        std::filesystem::remove(latest, ec);
+        std::filesystem::create_directory_symlink(run_stamp_, latest, ec);
+        if (ec) {
+            LOG(WARNING) << "cannot create link " << latest << ": " << ec.message();
+        }
+    } else {
+        LOG(WARNING) << latest << " exists and is not a link, not updated";
+    }
+
+    return stamped.string() + "/";
 }
 
 bool SlamSystem::Init(const std::string& yaml_path) {
@@ -45,6 +82,18 @@ bool SlamSystem::Init(const std::string& yaml_path) {
     options_.with_2dvisualization_ = yaml["system"]["with_2dui"].as<bool>();
     options_.with_gridmap_ = yaml["system"]["with_g2p5"].as<bool>();
     options_.step_on_kf_ = yaml["system"]["step_on_kf"].as<bool>();
+    if (yaml["system"]["map_timestamp_folder"]) {
+        map_timestamp_folder_ = yaml["system"]["map_timestamp_folder"].as<bool>();
+    }
+    if (yaml["system"]["global_map_voxel"]) {
+        global_map_voxel_ = yaml["system"]["global_map_voxel"].as<bool>();
+    }
+    if (yaml["system"]["global_map_resolution"]) {
+        global_map_res_ = yaml["system"]["global_map_resolution"].as<float>();
+    }
+    if (global_map_res_ <= 0.0f) {
+        global_map_voxel_ = false;  // resolution <= 0 also means: no voxel filter
+    }
     if (yaml["system"]["with_3dgs"]) {
         options_.with_3dgs_ = yaml["system"]["with_3dgs"].as<bool>();
     }
@@ -258,6 +307,7 @@ void SlamSystem::SaveMap(const std::string& path) {
     if (save_path.empty()) {
         save_path = "./data/" + map_name_ + "/";
     }
+    save_path = StampedSavePath(save_path);
 
     LOG(INFO) << "slam map saving to " << save_path;
 
@@ -305,7 +355,10 @@ void SlamSystem::SaveMap(const std::string& path) {
         global_map->height = 1;
         global_map->width = global_map->size();
     } else {
-        global_map = lio_->GetGlobalMap(use_lio_pose);
+        global_map = lio_->GetGlobalMap(use_lio_pose, global_map_voxel_, global_map_res_);
+        LOG(INFO) << "global map voxel filter: "
+                  << (global_map_voxel_ ? std::to_string(global_map_res_) + " m" : std::string("off"))
+                  << ", dynamic removal: " << (dynamic_filter_opt_.enable ? "on" : "off");
         if (!global_map || global_map->empty()) {
             LOG(ERROR) << "Empty global map, skip saving.";
             return;
@@ -673,6 +726,7 @@ bool SlamSystem::SaveMapExternal(const std::string& map_pcd_path, const std::str
     if (save_path.empty()) {
         save_path = "./data/" + map_name_ + "/";
     }
+    save_path = StampedSavePath(save_path);
 
     if (external_kfs_.empty()) {
         LOG(ERROR) << "[ExternalPose] No external keyframes loaded.";

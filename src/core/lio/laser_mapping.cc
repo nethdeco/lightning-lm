@@ -87,6 +87,20 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         }
         options_.proj_kfs_ = yaml["fasterlio"]["proj_kfs"].as<bool>();
 
+        // optional IMU outlier filter (default off)
+        if (yaml["fasterlio"]["imu_outlier_filter"]) {
+            imu_outlier_filter_en_ = yaml["fasterlio"]["imu_outlier_filter"].as<bool>();
+        }
+        if (yaml["fasterlio"]["imu_outlier_max_gyro_jump"]) {
+            imu_outlier_max_gyro_jump_ = yaml["fasterlio"]["imu_outlier_max_gyro_jump"].as<double>();
+        }
+        if (yaml["fasterlio"]["imu_outlier_max_acc_jump"]) {
+            imu_outlier_max_acc_jump_ = yaml["fasterlio"]["imu_outlier_max_acc_jump"].as<double>();
+        }
+        LOG(INFO) << "IMU outlier filter: " << (imu_outlier_filter_en_ ? "on" : "off")
+                  << ", max gyro jump " << imu_outlier_max_gyro_jump_ << " rad/s, max acc jump "
+                  << imu_outlier_max_acc_jump_ << " |g|";
+
     } catch (...) {
         LOG(ERROR) << "bad conversion";
         return false;
@@ -105,6 +119,9 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
     } else if (lidar_type == 4) {
         preprocess_->SetLidarType(LidarType::ROBOSENSE);
         LOG(INFO) << "Using RoboSense Lidar";
+    } else if (lidar_type == 5) {
+        preprocess_->SetLidarType(LidarType::LIVOX_MID360);
+        LOG(INFO) << "Using Livox Mid-360 Lidar (sensor_msgs::PointCloud2)";
     } else {
         LOG(WARNING) << "unknown lidar_type";
         return false;
@@ -151,7 +168,46 @@ LaserMapping::LaserMapping(Options options) : options_(options) {
     p_imu_.reset(new ImuProcess());
 }
 
-void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
+bool LaserMapping::AcceptIMU(const lightning::IMUPtr &imu) {
+    // Same rules as faster-lio IMUCallBack (commit 450864e): reject non-finite
+    // samples, samples whose |acc| is more than 50 % off the running reference,
+    // and samples that jump too far from the last accepted one.
+    const Vec3d &gyr = imu->angular_velocity;
+    const Vec3d &acc = imu->linear_acceleration;
+    bool ok = gyr.allFinite() && acc.allFinite();
+
+    if (ok) {
+        const double n = acc.norm();
+        if (imu_outlier_acc_norm_ref_ < 0) {
+            imu_outlier_acc_norm_ref_ = n;
+            imu_outlier_last_gyro_ = gyr;
+            imu_outlier_last_acc_ = acc;
+        }
+
+        const double ref = imu_outlier_acc_norm_ref_;
+        ok = std::abs(n - ref) < 0.5 * ref &&
+             (gyr - imu_outlier_last_gyro_).cwiseAbs().maxCoeff() < imu_outlier_max_gyro_jump_ &&
+             (acc - imu_outlier_last_acc_).cwiseAbs().maxCoeff() < imu_outlier_max_acc_jump_ * ref;
+
+        if (ok) {
+            imu_outlier_acc_norm_ref_ = 0.999 * ref + 0.001 * n;
+            imu_outlier_last_gyro_ = gyr;
+            imu_outlier_last_acc_ = acc;
+        }
+    }
+
+    if (!ok && ++imu_outlier_rejected_ % 100 == 1) {
+        LOG(WARNING) << "IMU outlier filter: rejected " << imu_outlier_rejected_ << " corrupted samples so far";
+    }
+
+    return ok;
+}
+
+bool LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
+    if (imu_outlier_filter_en_ && !AcceptIMU(imu)) {
+        return false;
+    }
+
     publish_count_++;
 
     double timestamp = imu->timestamp;
@@ -178,6 +234,7 @@ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
     last_timestamp_imu_ = timestamp;
 
     imu_buffer_.emplace_back(imu);
+    return true;
 }
 
 bool LaserMapping::Run() {

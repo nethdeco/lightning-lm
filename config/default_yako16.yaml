@@ -1,0 +1,194 @@
+# Configuration for tugbot2-dev at the Kawasaki yako site: single Velodyne VLP-16
+# (topic /omni_points, frame scan_omni, 5 Hz, ~55k points/scan, not tilted) plus
+# the robot IMU (/imu/data, frame imu_link, 50 Hz).
+#
+# Values taken from loc3d (~/datalogs/loc3d_ws/src/loc3d):
+#   - topics / frames:  config/robot_ros1.yaml, test_result/tests_2026-12-02.md
+#   - range 0.8-30 m:   config/lidars/velodyne16.yaml (indoor values for tugbot2-dev)
+#   - mount positions:  urdf/tugbot.urdf (base_link -> scan_omni / imu_link)
+# and checked against the bag kawasaki/2026/12_02/2026-12-02-12-38-39.bag
+# (ROS 1; the 12_01 bags have NO /imu/data and cannot be used with this LIO).
+#
+# IMU mounting (estimated from the bag, NOT the URDF): the URDF imu_link has
+# rpy (1.57, 0, 0), but the recorded data says otherwise. At standstill the
+# accelerometer reads (0.0, -0.03, -1.01) g, so the IMU z axis points down;
+# odometry yaw rate shows on -gz (corr 0.97), forward acceleration on -ay
+# (corr 0.69), centripetal acceleration on -ax. So, with scan_omni axes =
+# base_link axes:
+#   imu x = -base y,  imu y = -base x,  imu z = -base z
+# The accelerometer is in g (lightning-lm detects this and scales to m/s^2).
+#
+# KNOWN ISSUES of this robot's data:
+#   - ~3.7 % of /imu/data messages are corrupted (NaN / 1e30 values in
+#     acceleration and angular velocity). They are dropped by the IMU outlier
+#     filter (fasterlio.imu_outlier_*, ported from faster-lio, same values as
+#     its velodyne16.yaml for tugbot2).
+#   - The body frame of lightning-lm is the IMU frame, which is upside down on
+#     this robot: keyframe clouds have z pointing down, so the 2D grid map
+#     (g2p5, assumes z up) is disabled below. The 3D map / poses are not
+#     affected (align_gravity makes the world frame z-up).
+
+common:
+  dataset: "yako16"
+  lidar_topic: "/omni_points"        # sensor_msgs/PointCloud2, fields x y z intensity ring time
+  livox_lidar_topic: "/livox/lidar"  # not used (no Livox on this robot)
+  imu_topic: "/imu/data"
+
+# fasterlio parameters
+fasterlio:
+  lidar_type: 2                # 1 for Livox serials LiDAR, 2 for Velodyne LiDAR, 3 for ouster LiDAR,
+  scan_line: 16                # VLP-16 (rings 0-15)
+  blind: 0.8                   # m, points closer are dropped (loc3d velodyne16 min_range; robot body)
+  # Point "time" field is in seconds relative to the scan END ([-0.2, 0] s at
+  # 5 Hz); lightning-lm wants ms (time * time_scale) and shifts negative
+  # offsets to the scan start itself.
+  time_scale: 1e3
+
+  skip_lidar_num: 0            # frame skipping
+  point_filter_num: 2          # keep every 2nd point (~27k of 55k points per scan)
+  max_iteration: 4             # max IEKF iterations
+  filter_size_scan: 0.3        # m, scan voxel (indoor; loc3d uses 0.25)
+  filter_size_map: 0.3         # m
+
+  ivox_grid_resolution: 0.5    # default=0.2
+  ivox_nearby_type: 18         # 6, 18, 26
+  esti_plane_threshold: 0.1    # default=0.1
+
+  use_aa: false                # use anderson-acceleration
+
+  acc_cov: 0.1
+  gyr_cov: 0.1
+  b_acc_cov: 0.0001
+  b_gyr_cov: 0.0001
+  extrinsic_est_en: false      # true: enable the online estimation of IMU-LiDAR extrinsic
+  # LiDAR (scan_omni) pose in the IMU frame (imu_link):
+  #   R = R_imu_lidar (rows: imu x/y/z in lidar axes, see header)
+  #   T = R * (p_lidar - p_imu) in base_link, URDF positions
+  #       p_lidar = (-0.198721, 0, 0.582663), p_imu = (-0.20056, 0, 0.270658)
+  #       -> (0.0018, 0, 0.3120) in base_link -> (0, -0.0018, -0.3120) in imu_link
+  # (the URDF IMU position is unverified; the rotation is what matters most)
+  extrinsic_T: [ 0.0, -0.0018, -0.3120 ]
+  extrinsic_R: [  0, -1,  0,
+                 -1,  0,  0,
+                  0,  0, -1 ]
+  align_gravity: true          # world frame z-up from the initial accelerometer (IMU is upside down)
+  keep_first_imu_estimation: false
+  kf_dis_th: 1.0               # m, keyframe distance (indoor)
+  kf_angle_th: 10.0            # deg
+
+  enable_icp_part: false
+  plane_icp_weight: 300.0
+  min_pts: 300                 # fewer points than a Livox / 32-line scan
+  imu_filter: true             # gyro median / spike filter (does NOT remove NaN accelerations)
+  # IMU outlier filter (faster-lio commit 450864e): drops non-finite samples,
+  # |acc| more than 50 % off the running reference, and jumps between
+  # consecutive samples above these limits. Optional keys, default off.
+  imu_outlier_filter: true
+  imu_outlier_max_gyro_jump: 1.0   # rad/s between consecutive samples
+  imu_outlier_max_acc_jump: 0.5    # fraction of |g| between consecutive samples
+  proj_kfs: false
+
+
+g2p5:
+  # Disabled (system.with_g2p5: false): keyframe clouds are in the upside-down
+  # IMU frame. Values kept for completeness, as if the body frame were z-up:
+  # lidar 0.58 m above the floor (URDF), indoor obstacles 0.1-1.2 m.
+  esti_floor: false   # estimate the floor dynamically
+  lidar_height: 0.0   # lidar mount height
+  floor_height: -0.58 # default floor height (below the lidar)
+  min_th_floor: 0.10  # obstacles at least this high above the floor go into the grid map
+  max_th_floor: 1.20  # obstacles at most this high above the floor go into the grid map
+  grid_map_resolution: 0.05 # grid map resolution, m
+
+system:
+  with_loop_closing: true # loop closure
+  with_ui: true # 3D UI (Pangolin)
+  with_2dui: false # 2D UI
+  with_g2p5: false # 2D grid map (see g2p5 above)
+  step_on_kf: false # pause at each keyframe
+
+  enable_lidar_loc_skip: false
+  enable_lidar_loc_rviz: false
+  enable_lidar_odom_skip: false
+  evaluation: false
+  lidar_loc_skip_num: 4
+  lidar_odom_skip_num: 2
+  map_path: ./data/yako16_map/
+  # mapping saves into <map_path>/<MM-DD-HH-MM>/ (time at start), <map_path>/latest -> newest;
+  # localization uses <map_path>/latest/ when <map_path> itself holds no map. false: save into map_path.
+  map_timestamp_folder: true
+  pub_tf: true
+
+loop_closing:
+  loop_kf_gap: 20       # check every N keyframes
+  min_id_interval: 20   # keyframe ID interval of candidates
+  closest_id_th: 50     # min ID gap between current and history keyframe
+  max_range: 20.0       # m, max candidate distance (indoor)
+  ndt_score_th: 1.3     # NDT score threshold
+  with_height: false    # single floor
+
+
+### localization ================================================================================================
+lidar_loc:
+  enable_dynamic_polygon: false
+  enable_parking_static: true
+  enable_icp_adjust: false
+  filter_intensity_max: 100.0
+  filter_intensity_min: 10.0
+  filter_z_max: 30.0
+  filter_z_min: -1.0
+  force_2d: false
+  grid_search_angle_range: 180.0
+  grid_search_angle_step: 60
+  lidar_loc_odom_th: 0.5
+  init_with_fp: true
+  min_init_confidence: 1.8
+  update_dynamic_cloud: false   # its z filter (0.5 m .. filter_z_max) assumes a z-up body frame
+  update_err_h: 0.2
+  update_err_v: 0.2
+  update_kf_dis: 2.0
+  update_lidar_loc_score: 2.5
+  loc_on_kf: true
+  try_self_extrap: false
+maps:
+  delete_when_unload: false
+  dyn_cloud_policy: persistent
+  load_dyn_cloud: true
+  load_map_size: 2
+  max_pts_dyn_chunk: 100000
+  save_dyn_when_quit: true
+  save_dyn_when_unload: false
+  unload_map_size: 4
+  with_dyn_area: false
+pgo:
+  dr_ang_noise: 0.5
+  dr_pos_noise: 1.0
+  dr_pos_noise_ratio: 1.0
+  lidar_loc_ang_noise: 1.0
+  lidar_loc_outlier_th: 5.0
+  lidar_loc_pos_noise: 0.3
+  lidar_odom_ang_noise: 1.0
+  lidar_odom_pos_noise: 0.3
+  pgo_frame_converge_ang_th: 1.0
+  pgo_frame_converge_pos_th: 0.05
+  rtk_fix_ang_noise: 2.0
+  rtk_fix_pos_noise: 1.0
+  rtk_height_noise_ratio: 10.0
+  rtk_other_ang_noise: 10.0
+  rtk_other_pos_noise: 5.0
+  rtk_outlier_th: 1.0
+  smooth_factor: 0.01
+roi:
+  # Height window in the LIDAR frame (applied before the extrinsic): floor at
+  # -0.58 m (kept for the vertical constraint), warehouse up to ~4.4 m above
+  # the lidar (99th percentile in the bag).
+  height_max: 5.0
+  height_min: -1.0
+  range_max: 30     # m (loc3d velodyne16 max_range; not read by the current code)
+  range_min: 0.8    # m (not read by the current code; blind is used)
+ui:
+  # tugbot2 body, display only (rough estimate; the URDF has no body size)
+  car_length: 0.8
+  car_width: 0.6
+  car_height: 0.9
+  scans: 1

@@ -25,6 +25,10 @@ void PointCloudPreprocess::Process(const sensor_msgs::msg::PointCloud2 ::SharedP
             RoboSenseHandler(msg);
             break;
 
+        case LidarType::LIVOX_MID360:
+            LivoxMid360Handler(msg);
+            break;
+
         default:
             LOG(ERROR) << "Error LiDAR Type";
             break;
@@ -168,6 +172,61 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
         added_pt.intensity = pl_orig.points[i].intensity;
 
         added_pt.time = (pl_orig.points[i].timestamp - head_time) * 1e3;  //  / 1e6;  // curvature unit: ms
+
+        cloud_out_.points.push_back(added_pt);
+    }
+
+    cloud_out_.width = cloud_out_.size();
+    cloud_out_.height = 1;
+    cloud_out_.is_dense = false;
+}
+
+void PointCloudPreprocess::LivoxMid360Handler(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
+    // Livox driver PointCloud2 (e.g. Mid-360, livox_ros_driver2 xfer_format 0), as
+    // faster-lio LidarType::LIVOX: per-point absolute timestamp in ns (float64),
+    // line = laser id (Mid-360: 0-3), tag = return / noise flags.
+    cloud_out_.clear();
+    cloud_full_.clear();
+
+    pcl::PointCloud<livox_ros::Point> pl_orig;
+    pcl::fromROSMsg(*msg, pl_orig);
+
+    int plsize = pl_orig.size();
+    cloud_out_.reserve(plsize);
+
+    // offsets relative to the header stamp (the Livox driver stamps the first
+    // point); negative offsets are handled by LaserMapping like for Velodyne
+    const double head_time_ns = msg->header.stamp.sec * 1e9 + msg->header.stamp.nanosec;
+
+    for (int i = 0; i < plsize; i++) {
+        if (i % point_filter_num_ != 0) {
+            continue;
+        }
+
+        const auto &p = pl_orig.points[i];
+
+        // laser lines outside scan_line, and points flagged as noise (tag bits
+        // 4-5: 0x00 / 0x10 = normal return), are dropped as in faster-lio
+        if (p.line >= num_scans_ || ((p.tag & 0x30) != 0x10 && (p.tag & 0x30) != 0x00)) {
+            continue;
+        }
+
+        double range = p.x * p.x + p.y * p.y + p.z * p.z;
+
+        if (!std::isfinite(range) || range < (blind_ * blind_)) {
+            continue;
+        }
+
+        if (p.z < height_min_ || p.z > height_max_) {
+            continue;
+        }
+
+        PointType added_pt;
+        added_pt.x = p.x;
+        added_pt.y = p.y;
+        added_pt.z = p.z;
+        added_pt.intensity = p.intensity;
+        added_pt.time = (p.timestamp - head_time_ns) * 1e-6;  // curvature unit: ms
 
         cloud_out_.points.push_back(added_pt);
     }

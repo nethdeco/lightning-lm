@@ -10,6 +10,8 @@
 #include "io/yaml_io.h"
 #include "ui/pangolin_window.h"
 
+#include <filesystem>
+
 namespace lightning::loc {
 
 // ！ 构造函数
@@ -41,7 +43,20 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
     lidar_loc_options.update_dynamic_cloud_ = yaml.GetValue<bool>("lidar_loc", "update_dynamic_cloud");
     lidar_loc_options.force_2d_ = yaml.GetValue<bool>("lidar_loc", "force_2d");
     lidar_loc_options.map_option_.enable_dynamic_polygon_ = false;
-    lidar_loc_options.map_option_.map_path_ = global_map_path;
+    // Mapping saves into <map_path>/<MM-DD-HH-MM>/ with <map_path>/latest -> newest
+    // (SlamSystem::StampedSavePath): if map_path itself holds no map, use latest/.
+    std::string map_path = global_map_path;
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (!fs::exists(fs::path(map_path) / "index.txt", ec) &&
+            fs::exists(fs::path(map_path) / "latest" / "index.txt", ec)) {
+            map_path = (fs::path(map_path) / "latest").string() + "/";
+            LOG(INFO) << "no map in " << global_map_path << ", using the newest one: " << map_path << " -> "
+                      << fs::read_symlink(fs::path(global_map_path) / "latest", ec).string();
+        }
+    }
+    lidar_loc_options.map_option_.map_path_ = map_path;
     lidar_loc_ = std::make_shared<LidarLoc>(lidar_loc_options);
 
     if (options_.with_ui_) {
@@ -129,7 +144,10 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
         LOG(INFO) << "Using OUST 64 Lidar";
     } else if (lidar_type == 4) {
         preprocess_->SetLidarType(LidarType::ROBOSENSE);
-        LOG(INFO) << "Using OUST 64 Lidar";
+        LOG(INFO) << "Using RoboSense Lidar";
+    } else if (lidar_type == 5) {
+        preprocess_->SetLidarType(LidarType::LIVOX_MID360);
+        LOG(INFO) << "Using Livox Mid-360 Lidar (sensor_msgs::PointCloud2)";
     } else {
         LOG(WARNING) << "unknown lidar_type";
     }
@@ -266,14 +284,16 @@ void Localization::ProcessIMUMsg(IMUPtr imu) {
         return;
     }
 
+    /// 里程计处理IMU (false: rejected by the IMU outlier filter, nothing to update)
+    if (!lio_->ProcessIMU(imu)) {
+        return;
+    }
+
     double this_imu_time = imu->timestamp;
     if (last_imu_time_ > 0 && this_imu_time < last_imu_time_) {
         LOG(WARNING) << "IMU 时间异常：" << this_imu_time << ", last: " << last_imu_time_;
     }
     last_imu_time_ = this_imu_time;
-
-    /// 里程计处理IMU
-    lio_->ProcessIMU(imu);
 
     /// 这里需要 IMU predict，否则没法process DR了
     auto dr_state = lio_->GetIMUState();
