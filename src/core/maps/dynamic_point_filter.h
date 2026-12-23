@@ -20,48 +20,57 @@ class DynamicPointFilter {
     struct Options {
         bool enable = true;
 
-        /// 静态可见性投票细体素边长（米），建议 0.15~0.20 m
+        /// Edge length of the fine voxels for the visibility voting (m), 0.15-0.20 m recommended
         float voxel_size = 0.15f;
 
-        /// 局部表面法向估计父体素边长（米），用于保护缓坡路面、墙面与停放车顶（适配稀疏 16 线雷达）
+        /// Edge length of the parent voxels for the local surface normal estimation (m); protects gently
+        /// sloped roads, walls and parked car roofs (suited to sparse 16-line LiDARs)
         float planar_voxel_size = 1.0f;
 
-        /// 局部地面高程估计 2D 网格分辨率（米）
+        /// Resolution of the 2D grid for the local ground height estimation (m)
         float ground_grid_size = 1.0f;
 
-        /// 距局部地面高度 <= ground_protect_height 的底层点（路面/路缘）免受低掠射角穿透误删
+        /// Low points within ground_protect_height of the local ground (road surface / curbs) are protected
+        /// from false removal by low grazing rays
         float ground_protect_height = 0.30f;
 
-        /// 仅对距局部地面高度 <= max_dynamic_height 的区域执行动态剔除（保护高空树冠/架空线/高层外墙）
-        /// 设为 <= 0 则不限制高度
+        /// Dynamic removal only for points within max_dynamic_height above the local ground (protects high
+        /// tree crowns / overhead lines / upper building facades). <= 0: no height limit
         float max_dynamic_height = 2.8f;
 
-        /// 参与射线穿透投票的有效测距区间（米）
+        /// Valid range interval of the measurements whose rays take part in the voting (m)
         float min_range = 0.6f;
         float max_range = 40.0f;
 
-        /// 射线终点回缩安全缓冲：margin = max(hit_margin_base, hit_margin_ratio * range)
+        /// Safety margin by which a ray is shortened before its end point:
+        /// margin = max(hit_margin_base, hit_margin_ratio * range)
         float hit_margin_base = 0.30f;
         float hit_margin_ratio = 0.03f;
 
-        /// 射线到体素点质心的最大垂直距离（米）：射线必须真正穿过点云核心，而非擦过体素外角
+        /// Maximum perpendicular distance from the ray to the voxel's point centroid (m): the ray must really
+        /// pass through the points, not just clip a corner of the voxel
         float max_ray_perp_dist = 0.075f;
 
-        /// 平面/曲面体素最小入射角正弦 sin(theta)：射线近似平行掠射表面时不投穿透票（保护地面、墙面与车顶）
+        /// Minimum sine of the incidence angle sin(theta) on planar / curved voxels: rays nearly parallel to
+        /// (grazing) the surface do not cast free votes (protects ground, walls and car roofs)
         float min_incidence_sin = 0.26f;  // ~sin(15 deg)
 
-        /// 动态核心体素判定阈值
-        int min_free_votes = 3;          // 至少被多少个不同关键帧的射线干净穿透
-        float free_to_occ_ratio = 2.0f;  // 穿透帧数 / 命中帧数比例下限（保护细杆/停放车辆/静态雕塑）
-        int max_static_occ_votes = 4;    // 超过该命中帧数的高频静态物体要求 4.0x 穿透压倒优势才判动态
+        /// Thresholds for dynamic core voxels
+        int min_free_votes = 3;          // minimum number of different keyframes whose rays pass cleanly through
+        float free_to_occ_ratio = 2.0f;  // minimum ratio free frames / hit frames (protects thin poles / parked
+                                         // vehicles / static sculptures)
+        int max_static_occ_votes = 4;    // frequently seen static objects with more hit frames than this need a
+                                         // 4.0x free majority to be judged dynamic
 
-        /// 是否对已确认动态核心体素的 26-邻域弱支撑非地面体素做 1 步扩展清理（去脚边/尾迹残渣）
+        /// Whether to grow one step into weakly supported non-ground voxels in the 26-neighbourhood of confirmed
+        /// dynamic core voxels (removes leftovers at feet / trails)
         bool enable_cluster_grow = true;
 
-        /// 是否额外导出被剔除的动态点云 global_dynamic_removed.pcd（便于可视化检查）
+        /// Whether to also export the removed dynamic points as global_dynamic_removed.pcd (for visual checks)
         bool save_removed_pcd = false;
 
-        /// 并行线程上限（避免 100+ 核机器下线程局部戳数组占用过多缓存）
+        /// Upper limit of parallel threads (avoids thread-local stamp arrays using too much cache on 100+ core
+        /// machines)
         int max_threads = 16;
     };
 
@@ -86,15 +95,15 @@ class DynamicPointFilter {
     void SetOptions(const Options& opt) { opt_ = opt; }
 
     /**
-     * 对全局拼接点云执行离线多关键帧可见性去动态过滤。
+     * Offline multi-keyframe visibility-based dynamic point removal on the merged global cloud.
      *
-     * @param global_cloud      已变换到世界系的全局点云（如 5cm 或 10cm 拼接结果）
-     * @param keyframes         全部关键帧（kf->GetCloud() 位于 IMU 系，pose 为 T_w_imu）
-     * @param T_imu_lidar       LiDAR 到 IMU 的外参（用于精确计算激光雷达光心在世界系的位置）
-     * @param use_lio_pose      true 使用 GetLIOPose()，false 使用回环优化后的 GetOptPose()
-     * @param removed_cloud_out 可选输出：被剔除的动态点云（非空时填充）
-     * @param stats_out         可选输出：统计信息
-     * @return                  剔除动态物体后的静态全局点云
+     * @param global_cloud      global cloud already transformed to the world frame (e.g. a 5 cm or 10 cm merge)
+     * @param keyframes         all keyframes (kf->GetCloud() is in the IMU frame, the pose is T_w_imu)
+     * @param T_imu_lidar       LiDAR-to-IMU extrinsic (to compute the exact LiDAR origin in the world frame)
+     * @param use_lio_pose      true: use GetLIOPose(); false: use the loop-closure optimized GetOptPose()
+     * @param removed_cloud_out optional output: the removed dynamic points (filled if not null)
+     * @param stats_out         optional output: statistics
+     * @return                  static global cloud with the dynamic objects removed
      */
     CloudPtr Filter(const CloudPtr& global_cloud,
                     const std::vector<Keyframe::Ptr>& keyframes,

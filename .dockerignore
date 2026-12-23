@@ -1,0 +1,4 @@
+# Build context = package root; the Dockerfile only needs these files.
+*
+!package.xml
+!thirdparty/Pangolin-0.9.3.zip

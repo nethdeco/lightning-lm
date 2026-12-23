@@ -15,7 +15,8 @@ What this fork adds on top of upstream:
 | RViz config and helper for online localization | `config/rviz/lightning_loc.rviz`, `scripts/loc_rviz_demo.sh` |
 | Test result on the yako Mid-360 bag | [`results/yako_livox_12_8_20261222/result.md`](./results/yako_livox_12_8_20261222/result.md) |
 | Map timestamp folders (`<map_path>/<MM-DD-HH-MM>/` + `latest`) | `src/core/system/slam.cc`, `src/core/localization/localization.cpp` |
-| Notes: dynamic object removal, keyframes, map resolution | [`doc/map_building_and_dynamic_removal.md`](./doc/map_building_and_dynamic_removal.md) |
+| Notes: dynamic object removal, keyframes, map resolution | [`doc/map_building_and_dynamic_removal.md`](./doc/map_building_and_dynamic_removal.md), [`src/core/maps/README.md`](./src/core/maps/README.md) |
+| Notes: the `miao` graph optimization library (loop closure, localization smoothing) | [`src/core/miao/README.md`](./src/core/miao/README.md) |
 
 ---
 

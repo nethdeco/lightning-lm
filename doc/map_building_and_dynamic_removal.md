@@ -2,7 +2,7 @@
 
 How Lightning-LM builds the saved map (`global.pcd`, tiles, 2D grid), when moving objects are removed, and where to change which frames go into the map, how many, and at what resolution. Line numbers refer to the code as of 2026-12-22 and may shift.
 
-Back to the [quick start](../README.md).
+Back to the [quick start](../README.md). The dynamic removal parameters are also listed next to the code in [src/core/maps/README.md](../src/core/maps/README.md).
 
 ---
 
